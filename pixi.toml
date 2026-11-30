@@ -1,0 +1,18 @@
+[workspace]
+name = "claimdag"
+channels = ["conda-forge"]
+platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
+
+# Cargo.toml asks for rust 1.85 or newer; this pins the 1.89 series.
+# cargo, clippy and rustfmt come from the rust package; the compilers
+# are the linker and C toolchain the build scripts call.
+[dependencies]
+rust = "1.89.*"
+c-compiler = "*"
+cxx-compiler = "*"
+
+[tasks]
+build = "cargo build --release --workspace"
+test = "cargo test --workspace"
+clippy = "cargo clippy --workspace --all-targets -- -D warnings"
+fmt-check = "cargo fmt --all --check"
