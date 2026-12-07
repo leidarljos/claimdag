@@ -1,7 +1,9 @@
 //! Unpacked Cap'n snapshot. Hosts mmap `work.bin`.
 
 use std::fs::File;
+use std::io::Cursor;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use capnp::message::{Builder, HeapAllocator, ReaderOptions};
 use capnp::serialize;
@@ -13,6 +15,74 @@ use crate::id::WorkId;
 
 pub const SNAP_BIN: &str = "work.bin";
 
+static SNAP_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn build_snap_message(
+    next_seq: u64,
+    mint_seq: u64,
+    nodes: &[&WorkNode],
+) -> Result<Builder<HeapAllocator>, String> {
+    let count = u32::try_from(nodes.len())
+        .map_err(|_| format!("snapshot has too many nodes ({})", nodes.len()))?;
+    let mut message = Builder::new(HeapAllocator::new());
+    {
+        let mut snap = message.init_root::<claimdag_capnp::snap::Builder>();
+        snap.set_format(FORMAT_V1);
+        snap.set_next_seq(next_seq);
+        snap.set_mint_seq(mint_seq);
+        let mut list = snap.init_nodes(count);
+        for (i, n) in nodes.iter().enumerate() {
+            fill_node(list.reborrow().get(i as u32), n)?;
+        }
+    }
+    Ok(message)
+}
+
+/// Encode a slice of nodes as a binary Cap'n Proto `Snap` message.
+pub fn encode_nodes_capnp(nodes: &[&WorkNode]) -> Result<Vec<u8>, String> {
+    let message = build_snap_message(0, 0, nodes)?;
+    let mut buf = Vec::new();
+    serialize::write_message(&mut buf, &message).map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+/// Decode a binary Cap'n Proto `Snap` message back into its nodes.
+pub fn decode_nodes_capnp(bytes: &[u8]) -> Result<Vec<WorkNode>, String> {
+    let reader = serialize::read_message(&mut Cursor::new(bytes), ReaderOptions::new())
+        .map_err(|e| e.to_string())?;
+    let snap = reader
+        .get_root::<claimdag_capnp::snap::Reader>()
+        .map_err(|e| e.to_string())?;
+    let list = snap.get_nodes().map_err(|e| e.to_string())?;
+    let mut nodes = Vec::with_capacity(list.len() as usize);
+    for n in list.iter() {
+        nodes.push(node_from_reader(n)?);
+    }
+    Ok(nodes)
+}
+
+/// Encode a single node as a binary Cap'n Proto `Node` message.
+pub fn encode_node_capnp(node: &WorkNode) -> Result<Vec<u8>, String> {
+    let mut message = Builder::new(HeapAllocator::new());
+    {
+        let root = message.init_root::<claimdag_capnp::node::Builder>();
+        fill_node(root, node)?;
+    }
+    let mut buf = Vec::new();
+    serialize::write_message(&mut buf, &message).map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+/// Decode a single binary Cap'n Proto `Node` message.
+pub fn decode_node_capnp(bytes: &[u8]) -> Result<WorkNode, String> {
+    let reader = serialize::read_message(&mut Cursor::new(bytes), ReaderOptions::new())
+        .map_err(|e| e.to_string())?;
+    let root = reader
+        .get_root::<claimdag_capnp::node::Reader>()
+        .map_err(|e| e.to_string())?;
+    node_from_reader(root)
+}
+
 pub fn write_bin(
     dir: &Path,
     next_seq: u64,
@@ -21,35 +91,36 @@ pub fn write_bin(
 ) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = dir.join(SNAP_BIN);
-    let tmp = dir.join("work.bin.tmp");
-    let mut message = Builder::new(HeapAllocator::new());
-    {
-        let mut snap = message.init_root::<claimdag_capnp::snap::Builder>();
-        snap.set_format(FORMAT_V1);
-        snap.set_next_seq(next_seq);
-        snap.set_mint_seq(mint_seq);
-        let mut list = snap.init_nodes(nodes.len() as u32);
-        for (i, n) in nodes.iter().enumerate() {
-            fill_node(list.reborrow().get(i as u32), n);
-        }
+    let seq = SNAP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{SNAP_BIN}.{}.{seq}.tmp", std::process::id()));
+    let message = build_snap_message(next_seq, mint_seq, nodes)?;
+    let write_res = (|| -> Result<(), String> {
+        let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
+        serialize::write_message(&mut f, &message).map_err(|e| e.to_string())?;
+        // The bytes reach the disk before the name moves, and the directory
+        // entry after, so a crash leaves the old snapshot or the new one and
+        // never a renamed file that is still empty.
+        f.sync_all().map_err(|e| e.to_string())?;
+        drop(f);
+        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+        File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
-    serialize::write_message(&mut f, &message).map_err(|e| e.to_string())?;
-    // The bytes reach the disk before the name moves, and the directory
-    // entry after, so a crash leaves the old snapshot or the new one and
-    // never a renamed file that is still empty.
-    f.sync_all().map_err(|e| e.to_string())?;
-    drop(f);
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-    File::open(dir)
-        .and_then(|d| d.sync_all())
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    write_res
 }
 
 pub fn read_bin(dir: &Path) -> Result<(u64, u64, Vec<WorkNode>), String> {
     let path = dir.join(SNAP_BIN);
     let file = File::open(&path).map_err(|e| e.to_string())?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    if len == 0 {
+        return Err(format!("{}: empty snapshot file", path.display()));
+    }
     let map = unsafe { Mmap::map(&file).map_err(|e| e.to_string())? };
     let mut slice: &[u8] = &map;
     let reader = serialize::read_message_from_flat_slice(&mut slice, ReaderOptions::new())
@@ -72,7 +143,7 @@ fn fill_id(mut b: claimdag_capnp::work_id::Builder<'_>, id: WorkId) {
     b.set_lo(id.lo);
 }
 
-fn fill_node(mut b: claimdag_capnp::node::Builder<'_>, n: &WorkNode) {
+fn fill_node(mut b: claimdag_capnp::node::Builder<'_>, n: &WorkNode) -> Result<(), String> {
     fill_id(b.reborrow().init_id(), n.id);
     b.set_kind(kind_to_cap(n.kind));
     b.set_status(status_to_cap(n.status));
@@ -80,7 +151,9 @@ fn fill_node(mut b: claimdag_capnp::node::Builder<'_>, n: &WorkNode) {
     fill_id(b.reborrow().init_assignee(), n.assignee);
     fill_id(b.reborrow().init_parent(), n.parent);
     {
-        let mut deps = b.reborrow().init_deps(n.deps.len() as u32);
+        let dep_count = u32::try_from(n.deps.len())
+            .map_err(|_| format!("node {} has too many deps ({})", n.id.to_hex(), n.deps.len()))?;
+        let mut deps = b.reborrow().init_deps(dep_count);
         for (i, d) in n.deps.iter().enumerate() {
             fill_id(deps.reborrow().get(i as u32), *d);
         }
@@ -91,6 +164,7 @@ fn fill_node(mut b: claimdag_capnp::node::Builder<'_>, n: &WorkNode) {
     b.set_finished_unix(n.finished_unix);
     b.set_summary(n.summary.as_str());
     b.set_archived(n.archived);
+    Ok(())
 }
 
 fn id_from_reader(r: claimdag_capnp::work_id::Reader<'_>) -> WorkId {
@@ -198,5 +272,47 @@ fn role_from_cap(r: claimdag_capnp::Role) -> WorkRole {
         claimdag_capnp::Role::Verifier => WorkRole::Verifier,
         claimdag_capnp::Role::Orchestrator => WorkRole::Orchestrator,
         claimdag_capnp::Role::General => WorkRole::General,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_snapshot_returns_clear_error_and_capnp_round_trips() {
+        let dir = std::env::temp_dir().join(format!("claimdag-empty-snap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(SNAP_BIN), b"").unwrap();
+        let err = read_bin(&dir).unwrap_err();
+        assert!(err.contains("empty snapshot"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let node = WorkNode {
+            id: WorkId { hi: 1, lo: 2 },
+            kind: WorkKind::Task,
+            status: WorkStatus::Ready,
+            role: WorkRole::Implementor,
+            assignee: WorkId::ZERO,
+            parent: WorkId::ZERO,
+            deps: vec![WorkId { hi: 3, lo: 4 }],
+            cas_gen: 7,
+            created_unix: 100,
+            updated_unix: 200,
+            finished_unix: 0,
+            summary: "capnp wire".into(),
+            archived: false,
+        };
+        let one = encode_node_capnp(&node).unwrap();
+        let back_one = decode_node_capnp(&one).unwrap();
+        assert_eq!(back_one.id, node.id);
+        assert_eq!(back_one.summary, "capnp wire");
+        assert_eq!(back_one.deps, node.deps);
+
+        let many = encode_nodes_capnp(&[&node]).unwrap();
+        let back_many = decode_nodes_capnp(&many).unwrap();
+        assert_eq!(back_many.len(), 1);
+        assert_eq!(back_many[0].id, node.id);
     }
 }

@@ -18,7 +18,9 @@ pub use graph::{
 pub use id::{mint_work_id, WorkId};
 pub use label::{append as append_warn, emit as emit_warn, line as warn_line, FILE as WARN_LOG};
 pub use seat::{locate, resolve_dir, Located};
-pub use snap::SNAP_BIN;
+pub use snap::{
+    decode_node_capnp, decode_nodes_capnp, encode_node_capnp, encode_nodes_capnp, SNAP_BIN,
+};
 
 pub mod lock;
 pub use lock::lock_dir;

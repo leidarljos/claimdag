@@ -63,6 +63,9 @@ pub fn lock_dir(dir: &Path) -> Result<Lock, String> {
     // SAFETY: flock on a descriptor this function owns, then the Lock does.
     while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
         if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
             return Err(format!("{}: {err}", path.display()));
         }

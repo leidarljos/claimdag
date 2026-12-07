@@ -40,11 +40,17 @@ enum Cmd {
         /// Machine JSON (TUI and hosts). Default is text lines.
         #[arg(long)]
         json: bool,
+        /// Binary Cap'n Proto Snap wire output on stdout.
+        #[arg(long)]
+        capnp: bool,
     },
     /// Print one node by 32-hex id.
     Get {
         /// 32-hex node id.
         id: String,
+        /// Binary Cap'n Proto Node wire output on stdout.
+        #[arg(long)]
+        capnp: bool,
     },
     /// Create or update a node. Omit --id to mint.
     Upsert {
@@ -98,6 +104,9 @@ enum Cmd {
         /// Machine JSON (default is text lines).
         #[arg(long)]
         json: bool,
+        /// Binary Cap'n Proto Snap wire output on stdout.
+        #[arg(long)]
+        capnp: bool,
     },
     /// Atomically claim the best available ready node with load-balanced selection.
     ClaimNext {
@@ -572,6 +581,7 @@ fn run() -> Result<(), String> {
             archived,
             all,
             json,
+            capnp,
         } => {
             let (show_terminal, show_archived) = if all {
                 (true, true)
@@ -579,7 +589,13 @@ fn run() -> Result<(), String> {
                 (terminal, archived)
             };
             let nodes = g.list_view(show_terminal, show_archived);
-            if json {
+            if capnp {
+                use std::io::Write;
+                let bytes = claimdag::encode_nodes_capnp(&nodes)?;
+                let mut stdout = std::io::stdout().lock();
+                stdout.write_all(&bytes).map_err(|e| e.to_string())?;
+                stdout.flush().map_err(|e| e.to_string())?;
+            } else if json {
                 print_list_json(&nodes)?;
             } else {
                 for n in nodes {
@@ -587,12 +603,20 @@ fn run() -> Result<(), String> {
                 }
             }
         }
-        Cmd::Get { id } => {
+        Cmd::Get { id, capnp } => {
             let id = parse_id(&id, &g)?;
             let n = g
                 .get(id)
                 .ok_or_else(|| format!("get: unknown id {}. claimdag list --all", id.to_hex()))?;
-            print_get(n);
+            if capnp {
+                use std::io::Write;
+                let bytes = claimdag::encode_node_capnp(n)?;
+                let mut stdout = std::io::stdout().lock();
+                stdout.write_all(&bytes).map_err(|e| e.to_string())?;
+                stdout.flush().map_err(|e| e.to_string())?;
+            } else {
+                print_get(n);
+            }
         }
         Cmd::Upsert {
             id,
@@ -653,6 +677,7 @@ fn run() -> Result<(), String> {
             slack,
             balanced,
             json,
+            capnp,
         } => {
             let role = parse_role(&role)?;
             let assignee = parse_id(&assignee, &g)?;
@@ -661,10 +686,18 @@ fn run() -> Result<(), String> {
             } else {
                 g.ready_view()
             };
-            // One walk for every row. The view sorts by its own pass over
-            // the same depth; this one is what the seat reads.
-            let depth = g.critical_depth();
-            print_ready(&nodes, &depth, json)?;
+            if capnp {
+                use std::io::Write;
+                let bytes = claimdag::encode_nodes_capnp(&nodes)?;
+                let mut stdout = std::io::stdout().lock();
+                stdout.write_all(&bytes).map_err(|e| e.to_string())?;
+                stdout.flush().map_err(|e| e.to_string())?;
+            } else {
+                // One walk for every row. The view sorts by its own pass over
+                // the same depth; this one is what the seat reads.
+                let depth = g.critical_depth();
+                print_ready(&nodes, &depth, json)?;
+            }
         }
         Cmd::ClaimNext {
             assignee,

@@ -941,7 +941,7 @@ impl WorkGraph {
             .max()
             .unwrap_or(0);
 
-        let slack_u32 = slack as u32;
+        let slack_u32 = u32::try_from(slack).unwrap_or(u32::MAX);
         let seed = if assignee.is_zero() {
             0x9e3779b97f4a7c15
         } else {
@@ -952,15 +952,17 @@ impl WorkGraph {
             let da = depth.get(&a.id).copied().unwrap_or(0);
             let db = depth.get(&b.id).copied().unwrap_or(0);
 
-            let band_a = if da + slack_u32 >= max_depth {
+            let da_slack = da.saturating_add(slack_u32);
+            let db_slack = db.saturating_add(slack_u32);
+            let band_a = if da_slack >= max_depth {
                 0
             } else {
-                max_depth.saturating_sub(da + slack_u32)
+                max_depth.saturating_sub(da_slack)
             };
-            let band_b = if db + slack_u32 >= max_depth {
+            let band_b = if db_slack >= max_depth {
                 0
             } else {
-                max_depth.saturating_sub(db + slack_u32)
+                max_depth.saturating_sub(db_slack)
             };
 
             let tier_a = role_affinity_tier(a.role, role);
@@ -1010,13 +1012,13 @@ impl WorkGraph {
             .max()
             .unwrap_or(0);
 
-        let slack_u32 = slack as u32;
+        let slack_u32 = u32::try_from(slack).unwrap_or(u32::MAX);
 
         let band_0: Vec<&WorkNode> = open
             .into_iter()
             .filter(|n| {
                 let d = depth.get(&n.id).copied().unwrap_or(0);
-                d + slack_u32 >= max_depth
+                d.saturating_add(slack_u32) >= max_depth
             })
             .collect();
 
@@ -1726,9 +1728,20 @@ impl WorkGraph {
                 .write_all(fresh.concat().as_bytes());
         }
         let kept = every[every.len() - MAX_PRUNED..].join("\n") + "\n";
-        let tmp = dir.join("pruned.log.tmp");
-        std::fs::write(&tmp, kept)?;
-        std::fs::rename(tmp, path)
+        static PRUNE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = PRUNE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!("pruned.log.{}.{seq}.tmp", std::process::id()));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(kept.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, &path)
+        })();
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        write_res
     }
 }
 
@@ -2653,5 +2666,42 @@ mod tests {
             .claim_next(worker3, WorkRole::Unset, 1)
             .expect_err("no ready work");
         assert_eq!(no_work_err, "claim-next: no ready work");
+    }
+
+    #[test]
+    fn large_slack_saturates_without_overflow_or_truncation() {
+        let mut g = WorkGraph::default();
+        let a = id(1);
+        let b = id(2);
+        let actor = id(99);
+        g.upsert(
+            a,
+            WorkFields {
+                kind: WorkKind::Task,
+                status: WorkStatus::Ready,
+                role: WorkRole::General,
+                parent: WorkId::ZERO,
+                actor,
+                summary: "head",
+            },
+        )
+        .unwrap();
+        g.upsert(
+            b,
+            WorkFields {
+                kind: WorkKind::Task,
+                status: WorkStatus::Ready,
+                role: WorkRole::Implementor,
+                parent: WorkId::ZERO,
+                actor,
+                summary: "leaf",
+            },
+        )
+        .unwrap();
+        let view = g.ready_view_balanced(WorkRole::Implementor, id(10), usize::MAX);
+        assert_eq!(view.len(), 2);
+        assert_eq!(view[0].id, b);
+        let picked = g.select_balanced_ready(WorkRole::Implementor, id(10), usize::MAX);
+        assert_eq!(picked.unwrap().id, b);
     }
 }
