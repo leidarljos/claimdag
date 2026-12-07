@@ -151,8 +151,13 @@ fn fill_node(mut b: claimdag_capnp::node::Builder<'_>, n: &WorkNode) -> Result<(
     fill_id(b.reborrow().init_assignee(), n.assignee);
     fill_id(b.reborrow().init_parent(), n.parent);
     {
-        let dep_count = u32::try_from(n.deps.len())
-            .map_err(|_| format!("node {} has too many deps ({})", n.id.to_hex(), n.deps.len()))?;
+        let dep_count = u32::try_from(n.deps.len()).map_err(|_| {
+            format!(
+                "node {} has too many deps ({})",
+                n.id.to_hex(),
+                n.deps.len()
+            )
+        })?;
         let mut deps = b.reborrow().init_deps(dep_count);
         for (i, d) in n.deps.iter().enumerate() {
             fill_id(deps.reborrow().get(i as u32), *d);
