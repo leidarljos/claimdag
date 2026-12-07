@@ -1,0 +1,100 @@
+# claimdag — Full Technical Overview
+
+Canonical documentation: https://leidarljos.github.io/claimdag/
+Source repository: https://github.com/leidarljos/claimdag
+
+## Summary
+
+Claim dependency DAG tracker and lease coordinator.
+
+## Key Pages
+
+- Install: https://leidarljos.github.io/claimdag/install.html
+- Tutorial: https://leidarljos.github.io/claimdag/getting-started.html
+- How-to: https://leidarljos.github.io/claimdag/howto.html
+- Topics: https://leidarljos.github.io/claimdag/topics.html
+- Reference: https://leidarljos.github.io/claimdag/reference.html
+- Changelog: https://leidarljos.github.io/claimdag/changelog.html
+
+## README Excerpt
+
+<p align="center">
+  <img src="docs/logo/icon.svg" width="120" height="120" alt="claimdag">
+</p>
+
+# claimdag
+
+**What is claimable right now?** CAS claim and complete on a DAG. One writer. Unpacked Cap'n on disk.
+
+The host process is the sole mutator. Snapshot is `work.bin` (mmap).
+This crate has no RPC surface.
+
+Docs: https://leidarljos.github.io/claimdag/
+
+| Page | What it answers |
+|---|---|
+| [Install](https://leidarljos.github.io/claimdag/install.html) | Linux and macOS archives, and a source build |
+| [Getting started](https://leidarljos.github.io/claimdag/getting-started.html) | Upsert, claim, complete on a scratch graph |
+| [How-to](https://leidarljos.github.io/claimdag/howto.html) | Leases, release, ready |
+| [Concepts](https://leidarljos.github.io/claimdag/concepts.html) | Nodes, the parent edge, the dependency, the generation |
+| [Reference](https://leidarljos.github.io/claimdag/reference.html) | Verbs, generation, snapshot |
+| [API](https://leidarljos.github.io/claimdag/api.html) | Library items generated from the crate |
+| [Explanation](https://leidarljos.github.io/claimdag/explanation.html) | Why completing leaves the tracker ticket unchanged |
+| [Changelog](https://leidarljos.github.io/claimdag/changelog.html) | What each version changed |
+
+The seat that claims through this graph is documented at https://leidarljos.github.io.
+
+```console
+$ cargo add claimdag
+$ cargo binstall claimdag-cli claimdag-mcp claimdag-tui
+```
+
+`cargo binstall` fetches the prebuilt binaries from the GitHub release.
+`cargo install --locked` takes the same crate names and builds from source.
+From a checkout of this repository, install onto `PATH` with:
+
+```console
+$ cargo install --locked --path crates/claimdag-cli
+$ cargo install --locked --path crates/claimdag-mcp
+$ cargo install --locked --path crates/claimdag-tui
+```
+
+## First minute
+
+```console
+$ export CLAIMDAG_DIR=/tmp/demo-claims
+$ a=$(claimdag upsert --summary "parse the manifest header")
+$ b=$(claimdag upsert --summary "reject a manifest with no header" --parent $a)
+$ claimdag link $a $b
+$ claimdag list
+71368334...  todo  task  gen=1  reject a manifest with no header
+092dca29...  ready  task  gen=1  parse the manifest header
+```
+
+```console
+$ me=$(printf '%032x' 7)
+$ a=$(claimdag --dir /tmp/demo-seat upsert --summary "land the adapter")
+$ b=$(claimdag --dir /tmp/demo-seat upsert --summary "write the tree")
+$ claimdag --dir /tmp/demo-seat link $a $b
+$ claimdag --dir /tmp/demo-seat list
+$ claimdag --dir /tmp/demo-seat list --json --all
+$ claimdag --dir /tmp/demo-seat claim $a --assignee $me
+$ claimdag --dir /tmp/demo-seat release $a --actor $me
+$ claimdag --dir /tmp/demo-seat complete $a --actor $me
+$ claimdag --dir /tmp/demo-seat archive $a
+```
+
+## Law
+
+- One in-process graph. The host is the sole mutator.
+- Snapshot is unpacked Cap'n `work.bin`. Hosts mmap it.
+- Ids are 128-bit `WorkId`. Kind, status, and role are closed enums.
+- Summary is the only open text field.
+- `claim` is CAS on `gen` (omit `--gen` to ignore). Terminal is sticky.
+- `archive` sets a flag on a terminal node. The status stays the terminal status it already had. The node stays in the snapshot.
+- Default `list` is live work only (`--terminal`, `--archived`, `--all`).
+- `link` is a boolean hard dependency.
+- `ready` is unblocked and unheld, deepest chain first. Take the first one.
+
+## Which ready node
+

@@ -19,15 +19,15 @@ jobs:
     # Same budget as the workspace check. This job builds one small crate.
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           # The toolchain the workspace check builds with.
           toolchain: 1.97.1
       # The generator is not a workspace member, so the workspace check
       # never compiles it. The cache keeps the tag's crate and the last
       # build; the key changes when the generator or its lockfile does.
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             crates/claimdag/tests/fixtures/gen-0.8.0/target
