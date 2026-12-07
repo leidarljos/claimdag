@@ -1,7 +1,7 @@
 //! Unpacked Cap'n snapshot. Hosts mmap `work.bin`.
 
 use std::fs::File;
-use std::io::Cursor;
+use std::io::{BufWriter, Cursor, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -24,7 +24,10 @@ fn build_snap_message(
 ) -> Result<Builder<HeapAllocator>, String> {
     let count = u32::try_from(nodes.len())
         .map_err(|_| format!("snapshot has too many nodes ({})", nodes.len()))?;
-    let mut message = Builder::new(HeapAllocator::new());
+    // Pre-size the first segment so the whole snapshot fits in one contiguous
+    // Cap'n Proto segment with no chained allocations or far pointers.
+    let est_words = (nodes.len() * 24 + 128).min(u32::MAX as usize) as u32;
+    let mut message = Builder::new(HeapAllocator::new().first_segment_words(est_words));
     {
         let mut snap = message.init_root::<claimdag_capnp::snap::Builder>();
         snap.set_format(FORMAT_V1);
@@ -95,8 +98,11 @@ pub fn write_bin(
     let tmp = dir.join(format!("{SNAP_BIN}.{}.{seq}.tmp", std::process::id()));
     let message = build_snap_message(next_seq, mint_seq, nodes)?;
     let write_res = (|| -> Result<(), String> {
-        let mut f = File::create(&tmp).map_err(|e| e.to_string())?;
-        serialize::write_message(&mut f, &message).map_err(|e| e.to_string())?;
+        let f = File::create(&tmp).map_err(|e| e.to_string())?;
+        let mut bw = BufWriter::with_capacity(64 * 1024, f);
+        serialize::write_message(&mut bw, &message).map_err(|e| e.to_string())?;
+        bw.flush().map_err(|e| e.to_string())?;
+        let f = bw.into_inner().map_err(|e| e.into_error().to_string())?;
         // The bytes reach the disk before the name moves, and the directory
         // entry after, so a crash leaves the old snapshot or the new one and
         // never a renamed file that is still empty.
