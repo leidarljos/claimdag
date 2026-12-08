@@ -5,11 +5,64 @@
 //! (mmap).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 use crate::id::{mint_work_id, WorkId};
+
+/// Fast non-cryptographic hasher for internal 128-bit [`WorkId`] maps/sets.
+/// Works equally well for production xxh3-128 IDs and sequential synthetic IDs.
+#[derive(Default, Clone, Copy, Debug)]
+struct WorkIdBuildHasher;
+
+#[derive(Default)]
+struct WorkIdHasher(u64);
+
+impl Hasher for WorkIdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        for chunk in bytes.chunks_exact(8) {
+            let v = u64::from_ne_bytes(chunk.try_into().unwrap());
+            h = (h.rotate_left(5) ^ v).wrapping_mul(K);
+        }
+        let rem = bytes.chunks_exact(8).remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for &b in rem {
+                tail = (tail << 8) | u64::from(b);
+            }
+            h = (h.rotate_left(5) ^ tail).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(K);
+    }
+}
+
+impl BuildHasher for WorkIdBuildHasher {
+    type Hasher = WorkIdHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        WorkIdHasher(0)
+    }
+}
+
+type IdMap<V> = HashMap<WorkId, V, WorkIdBuildHasher>;
+type IdSet = HashSet<WorkId, WorkIdBuildHasher>;
 
 /// How long a claim stands before anybody may take it back, in seconds. One
 /// value for every seat, or one takes back what another still holds.
@@ -369,6 +422,81 @@ impl WorkKind {
     }
 }
 
+/// Why an edge orders two nodes.
+///
+/// `Hard`, `Needs`, `Pin` and `History` block: the child waits, and adding
+/// one that would close a cycle is refused. `Advisory` is recorded and never
+/// orders the nodes, so it never closes a cycle and never keeps a node out
+/// of [`WorkGraph::ready_view`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeKind {
+    Hard,
+    Needs,
+    Pin,
+    History,
+    Advisory,
+}
+
+impl EdgeKind {
+    /// Whether this edge makes the child wait.
+    #[must_use]
+    pub fn blocks(self) -> bool {
+        !matches!(self, Self::Advisory)
+    }
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hard => "hard",
+            Self::Needs => "needs",
+            Self::Pin => "pin",
+            Self::History => "history",
+            Self::Advisory => "advisory",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "hard" => Some(Self::Hard),
+            "needs" => Some(Self::Needs),
+            "pin" => Some(Self::Pin),
+            "history" => Some(Self::History),
+            "advisory" => Some(Self::Advisory),
+            _ => None,
+        }
+    }
+}
+
+/// A call that could not be applied.
+///
+/// [`Fault::Cycle`] is the refusal for a blocking edge that would close a
+/// cycle, and for a blocking cycle already stored. The command line exits
+/// [`CYCLE_EXIT`] for it. Every other refusal is [`Fault::Msg`] and exits 1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fault {
+    /// `node` is on the cycle. For a refused link, it is the child that
+    /// would have gained the edge.
+    Cycle { node: WorkId },
+    /// A refusal whose text is already the whole message.
+    Msg(String),
+}
+
+/// Process status for [`Fault::Cycle`]. 1 is every other refusal, 2 is
+/// arguments the command line could not read.
+pub const CYCLE_EXIT: i32 = 3;
+
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cycle { node } => write!(f, "cycle involving {}", node.to_hex()),
+            Self::Msg(text) => f.write_str(text),
+        }
+    }
+}
+
+impl std::error::Error for Fault {}
+
 #[derive(Debug, Clone)]
 pub struct WorkNode {
     pub id: WorkId,
@@ -378,6 +506,9 @@ pub struct WorkNode {
     pub assignee: WorkId,
     pub parent: WorkId,
     pub deps: Vec<WorkId>,
+    /// Kind of each `deps` entry, in the same order. A missing slot is hard,
+    /// which is what a snapshot written before kinds stores.
+    pub dep_kinds: Vec<EdgeKind>,
     pub cas_gen: u64,
     pub created_unix: u64,
     pub updated_unix: u64,
@@ -386,6 +517,22 @@ pub struct WorkNode {
     pub summary: String,
     /// Soft hide. Only legal on a terminal node.
     pub archived: bool,
+}
+
+impl WorkNode {
+    /// The kind of `deps[index]`. A slot that was not stored is hard.
+    #[must_use]
+    pub fn kind_at(&self, index: usize) -> EdgeKind {
+        self.dep_kinds.get(index).copied().unwrap_or(EdgeKind::Hard)
+    }
+
+    /// Dependencies that order this node. Advisory edges are not among them.
+    pub fn blocking(&self) -> impl Iterator<Item = WorkId> + '_ {
+        self.deps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, id)| self.kind_at(i).blocks().then_some(*id))
+    }
 }
 
 /// One operation, as the graph saw it in this process.
@@ -422,7 +569,7 @@ pub struct WorkFields<'a> {
 
 #[derive(Debug, Default)]
 pub struct WorkGraph {
-    nodes: HashMap<WorkId, WorkNode>,
+    nodes: IdMap<WorkNode>,
     ledger: VecDeque<WorkLedgerEntry>,
     next_seq: u64,
     mint_seq: u64,
@@ -681,6 +828,7 @@ impl WorkGraph {
             assignee: WorkId::ZERO,
             parent,
             deps: Vec::new(),
+            dep_kinds: Vec::new(),
             // Start at 1 so wire expectedGen=0 means "ignore", not "assert gen 0".
             cas_gen: 1,
             created_unix: now,
@@ -741,25 +889,59 @@ impl WorkGraph {
         Ok(wid)
     }
 
+    /// Record a hard edge: `parent` finishes before `child`.
+    ///
+    /// The call shape from before kinds. [`WorkGraph::link_edge`] takes the kind.
     pub fn link_dep(&mut self, parent: WorkId, child: WorkId, actor: WorkId) -> Result<(), String> {
+        self.link_edge(parent, child, EdgeKind::Hard, actor)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Record an edge of `kind` from `parent` to `child`.
+    ///
+    /// A blocking kind that would close a cycle is [`Fault::Cycle`] and the
+    /// graph is left as it was. An advisory edge is stored and does not
+    /// order anything, so it is never a cycle.
+    pub fn link_edge(
+        &mut self,
+        parent: WorkId,
+        child: WorkId,
+        kind: EdgeKind,
+        actor: WorkId,
+    ) -> Result<(), Fault> {
         if parent.is_zero() || child.is_zero() {
-            return Err("link: zero id".into());
+            return Err(Fault::Msg("link: zero id".into()));
         }
         if parent == child {
-            return Err("link: self-dep".into());
+            return Err(Fault::Msg("link: self-dep".into()));
         }
         if !self.nodes.contains_key(&parent) {
-            return Err(missing_endpoint("link", "parent", parent));
+            return Err(Fault::Msg(missing_endpoint("link", "parent", parent)));
         }
         if !self.nodes.contains_key(&child) {
-            return Err(missing_endpoint("link", "child", child));
+            return Err(Fault::Msg(missing_endpoint("link", "child", child)));
         }
-        if self.would_cycle(parent, child) {
-            return Err("link: would create cycle".into());
+        // Checked before the write, including a repeat of an edge that is
+        // already there: a blocking walk that already reaches the child is
+        // the same refusal as a new edge would be.
+        if kind.blocks() && self.would_cycle(parent, child) {
+            return Err(Fault::Cycle { node: child });
         }
         let node = self.nodes.get_mut(&child).expect("child present");
-        if !node.deps.contains(&parent) {
+        if let Some(at) = node.deps.iter().position(|dep| *dep == parent) {
+            if node.kind_at(at) != kind {
+                if at < node.dep_kinds.len() {
+                    node.dep_kinds[at] = kind;
+                } else {
+                    node.dep_kinds.resize(at, EdgeKind::Hard);
+                    node.dep_kinds.push(kind);
+                }
+                node.updated_unix = Self::now();
+            }
+        } else {
             node.deps.push(parent);
+            node.dep_kinds.resize(node.deps.len() - 1, EdgeKind::Hard);
+            node.dep_kinds.push(kind);
             node.updated_unix = Self::now();
         }
         self.recompute_ready(child);
@@ -767,7 +949,7 @@ impl WorkGraph {
         Ok(())
     }
 
-    /// Drop a boolean hard dep. Missing edge is Ok.
+    /// Drop an edge. A missing edge is Ok.
     pub fn unlink_dep(
         &mut self,
         parent: WorkId,
@@ -781,9 +963,11 @@ impl WorkGraph {
             .nodes
             .get_mut(&child)
             .ok_or_else(|| missing_endpoint("unlink", "child", child))?;
-        let before = node.deps.len();
-        node.deps.retain(|d| *d != parent);
-        if node.deps.len() != before {
+        if let Some(at) = node.deps.iter().position(|dep| *dep == parent) {
+            node.deps.remove(at);
+            if at < node.dep_kinds.len() {
+                node.dep_kinds.remove(at);
+            }
             node.updated_unix = Self::now();
         }
         self.recompute_ready(child);
@@ -793,7 +977,7 @@ impl WorkGraph {
 
     fn would_cycle(&self, parent: WorkId, child: WorkId) -> bool {
         let mut stack = vec![parent];
-        let mut seen = HashSet::new();
+        let mut seen = IdSet::default();
         while let Some(id) = stack.pop() {
             if id == child {
                 return true;
@@ -802,7 +986,7 @@ impl WorkGraph {
                 continue;
             }
             if let Some(n) = self.nodes.get(&id) {
-                stack.extend(n.deps.iter().copied());
+                stack.extend(n.blocking());
             }
         }
         false
@@ -811,7 +995,7 @@ impl WorkGraph {
     /// Whether walking up from `from` reaches `target`; bounded by a visited set.
     fn parent_reaches(&self, from: WorkId, target: WorkId) -> bool {
         let mut at = from;
-        let mut seen = HashSet::new();
+        let mut seen = IdSet::default();
         while !at.is_zero() {
             if at == target {
                 return true;
@@ -827,56 +1011,122 @@ impl WorkGraph {
         false
     }
 
+    /// Dense `0..N` CSR + iterative DFS critical-depth computation.
+    /// Returns `(nodes_vec, depths)` indexed identically in `0..N`, avoiding
+    /// per-node `Vec` allocations, SipHash lookups, and recursion.
+    fn critical_depth_indexed(&self) -> (Vec<&WorkNode>, Vec<u32>) {
+        let n = self.nodes.len();
+        if n == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let mut nodes_vec: Vec<&WorkNode> = Vec::with_capacity(n);
+        let mut idx_map: IdMap<u32> = HashMap::with_capacity_and_hasher(n, WorkIdBuildHasher);
+        for (i, (&id, node)) in self.nodes.iter().enumerate() {
+            nodes_vec.push(node);
+            idx_map.insert(id, i as u32);
+        }
+
+        // Pass 1: count outgoing reverse edges (dep -> unfinished child) per node.
+        let mut out_deg = vec![0u32; n];
+        let mut total_edges = 0usize;
+        for node in &nodes_vec {
+            if node.archived || node.status.is_terminal() {
+                continue;
+            }
+            for dep in node.blocking() {
+                if let Some(&p) = idx_map.get(&dep) {
+                    out_deg[p as usize] += 1;
+                    total_edges += 1;
+                }
+            }
+        }
+
+        // Prefix sum into CSR offsets.
+        let mut offsets = vec![0u32; n + 1];
+        for i in 0..n {
+            offsets[i + 1] = offsets[i] + out_deg[i];
+        }
+
+        // Pass 2: scatter reverse edges into contiguous CSR array.
+        let mut edges = vec![0u32; total_edges];
+        let mut cursor = offsets[..n].to_vec();
+        for (child_idx, node) in nodes_vec.iter().enumerate() {
+            if node.archived || node.status.is_terminal() {
+                continue;
+            }
+            for dep in node.blocking() {
+                if let Some(&p) = idx_map.get(&dep) {
+                    let pos = cursor[p as usize] as usize;
+                    edges[pos] = child_idx as u32;
+                    cursor[p as usize] = (pos + 1) as u32;
+                }
+            }
+        }
+
+        // Iterative post-order DFS with O(1) cycle guard (0=unvisited, 1=visiting, 2=done).
+        let mut depths = vec![0u32; n];
+        let mut state = vec![0u8; n];
+        let mut stack: Vec<(u32, u32, u32)> = Vec::new();
+        for root in 0..n {
+            if state[root] != 0 {
+                continue;
+            }
+            state[root] = 1;
+            stack.push((root as u32, offsets[root], 0));
+            while let Some((u, edge_pos, best)) = stack.last_mut() {
+                let u_idx = *u as usize;
+                let end = offsets[u_idx + 1];
+                if *edge_pos < end {
+                    let v = edges[*edge_pos as usize];
+                    *edge_pos += 1;
+                    match state[v as usize] {
+                        2 => {
+                            let cand = 1 + depths[v as usize];
+                            if cand > *best {
+                                *best = cand;
+                            }
+                        }
+                        1 => {
+                            // Cycle in a corrupt file returns 0 for the child, so 1 + 0 = 1.
+                            if 1 > *best {
+                                *best = 1;
+                            }
+                        }
+                        _ => {
+                            state[v as usize] = 1;
+                            stack.push((v, offsets[v as usize], 0));
+                        }
+                    }
+                } else {
+                    let final_depth = *best;
+                    let finished_u = u_idx;
+                    stack.pop();
+                    depths[finished_u] = final_depth;
+                    state[finished_u] = 2;
+                    if let Some(parent) = stack.last_mut() {
+                        let cand = 1 + final_depth;
+                        if cand > parent.2 {
+                            parent.2 = cand;
+                        }
+                    }
+                }
+            }
+        }
+
+        (nodes_vec, depths)
+    }
+
     /// The longest chain of unfinished work below each node, unit cost: the
     /// list-scheduling priority (Hu, doi:10.1287/opre.9.6.841; Graham,
     /// doi:10.1137/0117039). Finished and archived nodes count for nothing.
     #[must_use]
     pub fn critical_depth(&self) -> HashMap<WorkId, u32> {
-        // Successors, built once; the nodes carry their parents.
-        let mut below: HashMap<WorkId, Vec<WorkId>> = HashMap::new();
-        for node in self.nodes.values() {
-            if node.archived || node.status.is_terminal() {
-                continue;
-            }
-            for dep in &node.deps {
-                below.entry(*dep).or_default().push(node.id);
-            }
+        let (nodes_vec, depths) = self.critical_depth_indexed();
+        let mut out = HashMap::with_capacity(nodes_vec.len());
+        for (node, d) in nodes_vec.into_iter().zip(depths) {
+            out.insert(node.id, d);
         }
-
-        let mut depth: HashMap<WorkId, u32> = HashMap::new();
-        for id in self.nodes.keys() {
-            Self::depth_below(*id, &below, &mut depth, &mut Vec::new());
-        }
-        depth
-    }
-
-    /// One node's depth, memoised; a cycle in a corrupt file terminates at
-    /// zero rather than hanging.
-    fn depth_below(
-        id: WorkId,
-        below: &HashMap<WorkId, Vec<WorkId>>,
-        depth: &mut HashMap<WorkId, u32>,
-        walking: &mut Vec<WorkId>,
-    ) -> u32 {
-        if let Some(held) = depth.get(&id) {
-            return *held;
-        }
-        if walking.contains(&id) {
-            return 0;
-        }
-        walking.push(id);
-        let deepest = below
-            .get(&id)
-            .map(|kids| {
-                kids.iter()
-                    .map(|kid| 1 + Self::depth_below(*kid, below, depth, walking))
-                    .max()
-                    .unwrap_or(0)
-            })
-            .unwrap_or(0);
-        walking.pop();
-        depth.insert(id, deepest);
-        deepest
+        out
     }
 
     /// The nodes a seat may take right now: unblocked and unfinished, the
@@ -884,25 +1134,53 @@ impl WorkGraph {
     /// touched, then id.
     #[must_use]
     pub fn ready_view(&self) -> Vec<&WorkNode> {
-        let depth = self.critical_depth();
-        let mut open: Vec<&WorkNode> = self
-            .nodes
-            .values()
-            .filter(|n| !n.archived)
-            .filter(|n| matches!(n.status, WorkStatus::Ready | WorkStatus::Todo))
-            .filter(|n| self.deps_satisfied(n))
-            .collect();
-        open.sort_by(|a, b| {
-            let (here, there) = (
-                depth.get(&a.id).copied().unwrap_or(0),
-                depth.get(&b.id).copied().unwrap_or(0),
-            );
-            there
-                .cmp(&here)
-                .then_with(|| b.updated_unix.cmp(&a.updated_unix))
-                .then_with(|| a.id.cmp(&b.id))
+        let (nodes_vec, depths) = self.critical_depth_indexed();
+        let mut keyed: Vec<(u32, u64, WorkId, &WorkNode)> = Vec::new();
+        for (node, d) in nodes_vec.into_iter().zip(depths) {
+            if !node.archived
+                && matches!(node.status, WorkStatus::Ready | WorkStatus::Todo)
+                && self.deps_satisfied(node)
+            {
+                keyed.push((d, node.updated_unix, node.id, node));
+            }
+        }
+        keyed.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
         });
-        open
+        keyed.into_iter().map(|(_, _, _, n)| n).collect()
+    }
+
+    /// Anti-starvation ready queue using Highest Response Ratio Next (HRRN):
+    /// priority `score = (1.0 + wait_secs / aging_secs) * (1.0 + critical_depth)`.
+    ///
+    /// Preserves critical-path urgency when work is fresh while guaranteeing
+    /// that long-waiting shallow nodes eventually overtake newly arriving deep
+    /// chains and never starve.
+    #[must_use]
+    pub fn ready_view_hrrn(&self, aging_secs: u64) -> Vec<&WorkNode> {
+        let now = Self::now();
+        let aging = aging_secs.max(1) as f64;
+        let (nodes_vec, depths) = self.critical_depth_indexed();
+        let mut keyed: Vec<(f64, u32, u64, WorkId, &WorkNode)> = Vec::new();
+        for (node, d) in nodes_vec.into_iter().zip(depths) {
+            if !node.archived
+                && matches!(node.status, WorkStatus::Ready | WorkStatus::Todo)
+                && self.deps_satisfied(node)
+            {
+                let wait = now.saturating_sub(node.updated_unix) as f64;
+                let response_ratio = (1.0 + wait / aging) * (1.0 + f64::from(d));
+                keyed.push((response_ratio, d, node.updated_unix, node.id, node));
+            }
+        }
+        keyed.sort_unstable_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        keyed.into_iter().map(|(_, _, _, _, n)| n).collect()
     }
 
     /// Ready nodes ordered by balanced suitability for `(role, assignee)`:
@@ -922,63 +1200,58 @@ impl WorkGraph {
         assignee: WorkId,
         slack: usize,
     ) -> Vec<&WorkNode> {
-        let depth = self.critical_depth();
-        let mut open: Vec<&WorkNode> = self
-            .nodes
-            .values()
-            .filter(|n| !n.archived)
-            .filter(|n| matches!(n.status, WorkStatus::Ready | WorkStatus::Todo))
-            .filter(|n| self.deps_satisfied(n))
-            .collect();
-
-        if open.is_empty() {
-            return open;
+        let (nodes_vec, depths) = self.critical_depth_indexed();
+        let mut open: Vec<(u32, &WorkNode)> = Vec::new();
+        let mut max_depth = 0u32;
+        for (node, d) in nodes_vec.into_iter().zip(depths) {
+            if !node.archived
+                && matches!(node.status, WorkStatus::Ready | WorkStatus::Todo)
+                && self.deps_satisfied(node)
+            {
+                if d > max_depth {
+                    max_depth = d;
+                }
+                open.push((d, node));
+            }
         }
 
-        let max_depth = open
-            .iter()
-            .map(|n| depth.get(&n.id).copied().unwrap_or(0))
-            .max()
-            .unwrap_or(0);
+        if open.is_empty() {
+            return Vec::new();
+        }
 
-        let slack_u32 = slack as u32;
+        let slack_u32 = u32::try_from(slack).unwrap_or(u32::MAX);
         let seed = if assignee.is_zero() {
             0x9e3779b97f4a7c15
         } else {
             assignee.hi ^ assignee.lo.rotate_left(17)
         };
 
-        open.sort_by(|a, b| {
-            let da = depth.get(&a.id).copied().unwrap_or(0);
-            let db = depth.get(&b.id).copied().unwrap_or(0);
+        // Schwartzian transform: compute band, tier, and dispersion hash once per node.
+        let mut keyed: Vec<(u32, u8, u32, u64, u64, WorkId, &WorkNode)> = open
+            .into_iter()
+            .map(|(d, n)| {
+                let d_slack = d.saturating_add(slack_u32);
+                let band = if d_slack >= max_depth {
+                    0
+                } else {
+                    max_depth.saturating_sub(d_slack)
+                };
+                let tier = role_affinity_tier(n.role, role);
+                let disp = xxh3_64_with_seed(&n.id.to_be_bytes(), seed);
+                (band, tier, d, disp, n.updated_unix, n.id, n)
+            })
+            .collect();
 
-            let band_a = if da + slack_u32 >= max_depth {
-                0
-            } else {
-                max_depth.saturating_sub(da + slack_u32)
-            };
-            let band_b = if db + slack_u32 >= max_depth {
-                0
-            } else {
-                max_depth.saturating_sub(db + slack_u32)
-            };
-
-            let tier_a = role_affinity_tier(a.role, role);
-            let tier_b = role_affinity_tier(b.role, role);
-
-            let disp_a = xxh3_64_with_seed(&a.id.to_be_bytes(), seed);
-            let disp_b = xxh3_64_with_seed(&b.id.to_be_bytes(), seed);
-
-            band_a
-                .cmp(&band_b)
-                .then_with(|| tier_a.cmp(&tier_b))
-                .then_with(|| db.cmp(&da))
-                .then_with(|| disp_a.cmp(&disp_b))
-                .then_with(|| a.updated_unix.cmp(&b.updated_unix))
-                .then_with(|| a.id.cmp(&b.id))
+        keyed.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| a.4.cmp(&b.4))
+                .then_with(|| a.5.cmp(&b.5))
         });
 
-        open
+        keyed.into_iter().map(|(_, _, _, _, _, _, n)| n).collect()
     }
 
     /// Pick the single best candidate ready node for `(role, assignee)` using
@@ -991,60 +1264,59 @@ impl WorkGraph {
         assignee: WorkId,
         slack: usize,
     ) -> Option<&WorkNode> {
-        let depth = self.critical_depth();
-        let open: Vec<&WorkNode> = self
-            .nodes
-            .values()
-            .filter(|n| !n.archived)
-            .filter(|n| matches!(n.status, WorkStatus::Ready | WorkStatus::Todo))
-            .filter(|n| self.deps_satisfied(n))
-            .collect();
+        let (nodes_vec, depths) = self.critical_depth_indexed();
+        let mut open: Vec<(u32, &WorkNode)> = Vec::new();
+        let mut max_depth = 0u32;
+        for (node, d) in nodes_vec.into_iter().zip(depths) {
+            if !node.archived
+                && matches!(node.status, WorkStatus::Ready | WorkStatus::Todo)
+                && self.deps_satisfied(node)
+            {
+                if d > max_depth {
+                    max_depth = d;
+                }
+                open.push((d, node));
+            }
+        }
 
         if open.is_empty() {
             return None;
         }
 
-        let max_depth = open
-            .iter()
-            .map(|n| depth.get(&n.id).copied().unwrap_or(0))
-            .max()
-            .unwrap_or(0);
+        let slack_u32 = u32::try_from(slack).unwrap_or(u32::MAX);
 
-        let slack_u32 = slack as u32;
-
-        let band_0: Vec<&WorkNode> = open
-            .into_iter()
-            .filter(|n| {
-                let d = depth.get(&n.id).copied().unwrap_or(0);
-                d + slack_u32 >= max_depth
-            })
-            .collect();
+        let mut min_tier = u8::MAX;
+        let mut band_0: Vec<(u32, u8, &WorkNode)> = Vec::new();
+        for (d, n) in open {
+            if d.saturating_add(slack_u32) >= max_depth {
+                let tier = role_affinity_tier(n.role, role);
+                if tier < min_tier {
+                    min_tier = tier;
+                }
+                band_0.push((d, tier, n));
+            }
+        }
 
         if band_0.is_empty() {
             return None;
         }
 
-        let min_tier = band_0
-            .iter()
-            .map(|n| role_affinity_tier(n.role, role))
-            .min()
-            .unwrap_or(2);
-
         // Sorted because `nodes` is a HashMap, whose order differs in every
         // process: the probes below index into this list, and the same
         // worker on the same graph has to land on the same two nodes.
-        let mut candidates: Vec<&WorkNode> = band_0
+        let mut candidates: Vec<(u32, &WorkNode)> = band_0
             .into_iter()
-            .filter(|n| role_affinity_tier(n.role, role) == min_tier)
+            .filter(|&(_, tier, _)| tier == min_tier)
+            .map(|(d, _, n)| (d, n))
             .collect();
-        candidates.sort_by_key(|n| n.id);
+        candidates.sort_unstable_by_key(|(_, n)| n.id);
 
         if candidates.len() == 1 {
-            return Some(candidates[0]);
+            return Some(candidates[0].1);
         }
 
         let n = candidates.len();
-        let (c1, c2) = if assignee.is_zero() {
+        let ((d1, c1), (d2, c2)) = if assignee.is_zero() {
             (candidates[0], candidates[1])
         } else {
             let seed1 = assignee.hi ^ 0x9e3779b97f4a7c15;
@@ -1058,9 +1330,6 @@ impl WorkGraph {
             }
             (candidates[idx1], candidates[idx2])
         };
-
-        let d1 = depth.get(&c1.id).copied().unwrap_or(0);
-        let d2 = depth.get(&c2.id).copied().unwrap_or(0);
 
         let c1_is_better = d1
             .cmp(&d2)
@@ -1076,9 +1345,10 @@ impl WorkGraph {
     }
 
     fn deps_satisfied(&self, node: &WorkNode) -> bool {
-        node.deps.iter().all(|d| {
+        // Advisory edges are recorded and do not keep the node out of ready.
+        node.blocking().all(|d| {
             self.nodes
-                .get(d)
+                .get(&d)
                 .map(|p| p.status == WorkStatus::Done)
                 .unwrap_or(false)
         })
@@ -1157,7 +1427,7 @@ impl WorkGraph {
             if !matches!(node.status, WorkStatus::Ready | WorkStatus::Todo) {
                 return Err(format!("claim: status {}", node.status.as_str()));
             }
-            node.deps.clone()
+            node.blocking().collect()
         };
         // The same predicate as `deps_satisfied`: done counts, anything else,
         // including a dependency no longer in the graph, does not.
@@ -1388,6 +1658,87 @@ impl WorkGraph {
         Ok(node.cas_gen)
     }
 
+    /// Strict Kleppmann-fenced lease heartbeat: refuses unless `actor` is
+    /// non-zero, matches the current holder, `expected_gen` matches the stored
+    /// `cas_gen`, and the node is `Claimed` or `Running`.
+    ///
+    /// Unlike [`Self::renew`], a stale or mismatched worker is strictly
+    /// refused and cannot extend another holder's lease.
+    pub fn heartbeat(
+        &mut self,
+        id: WorkId,
+        actor: WorkId,
+        expected_gen: u64,
+    ) -> Result<u64, String> {
+        if id.is_zero() {
+            return Err("heartbeat: zero id".into());
+        }
+        if actor.is_zero() {
+            return Err("heartbeat: actor is required".into());
+        }
+        let node = self
+            .nodes
+            .get_mut(&id)
+            .ok_or_else(|| unknown_id("heartbeat", id))?;
+        if !matches!(node.status, WorkStatus::Claimed | WorkStatus::Running) {
+            return Err(format!("heartbeat: status {}", node.status.as_str()));
+        }
+        if node.assignee != actor {
+            return Err(format!(
+                "heartbeat: holder mismatch. node {} is held by {}, not {}",
+                node.id.to_hex(),
+                node.assignee.to_hex(),
+                actor.to_hex()
+            ));
+        }
+        if node.cas_gen != expected_gen {
+            return Err(format!(
+                "heartbeat: gen mismatch. node {} is generation {}, got {}",
+                node.id.to_hex(),
+                node.cas_gen,
+                expected_gen
+            ));
+        }
+        node.updated_unix = Self::now();
+        let gen_val = node.cas_gen;
+        self.push_ledger(id, actor, "heartbeat");
+        Ok(gen_val)
+    }
+
+    /// Live lease diagnostics for every currently `Claimed` or `Running` node,
+    /// sorted by elapsed quiet time descending (most urgent / stale first).
+    #[must_use]
+    pub fn lease_diagnostics(&self, lease_secs: u64) -> Vec<crate::cpm::LeaseStatus> {
+        let now = Self::now();
+        let mut rows: Vec<crate::cpm::LeaseStatus> = self
+            .nodes
+            .values()
+            .filter(|n| matches!(n.status, WorkStatus::Claimed | WorkStatus::Running))
+            .map(|n| {
+                let elapsed_secs = now.saturating_sub(n.updated_unix);
+                let remaining_secs = lease_secs.saturating_sub(elapsed_secs);
+                let stale = elapsed_secs >= lease_secs;
+                crate::cpm::LeaseStatus {
+                    id: n.id,
+                    status: n.status.as_str(),
+                    holder: n.assignee,
+                    cas_gen: n.cas_gen,
+                    updated_unix: n.updated_unix,
+                    elapsed_secs,
+                    remaining_secs,
+                    stale,
+                    summary: n.summary.clone(),
+                }
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            b.elapsed_secs
+                .cmp(&a.elapsed_secs)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        rows
+    }
+
     pub fn set_running(&mut self, id: WorkId, actor: WorkId) -> Result<(), String> {
         let mismatch = {
             let node = self
@@ -1508,7 +1859,7 @@ impl WorkGraph {
             let deps = if terminal || status != WorkStatus::Done {
                 Vec::new()
             } else {
-                node.deps.clone()
+                node.blocking().collect()
             };
             (holder, terminal, deps)
         };
@@ -1590,35 +1941,43 @@ impl WorkGraph {
         Ok(())
     }
 
-    pub fn verify(&self) -> Result<(), String> {
-        for (id, n) in &self.nodes {
-            for d in &n.deps {
-                if !self.nodes.contains_key(d) {
-                    return Err(format!(
+    pub fn verify(&self) -> Result<(), Fault> {
+        // Sorted so the node named in a cycle does not depend on hash order.
+        let mut ids: Vec<WorkId> = self.nodes.keys().copied().collect();
+        ids.sort();
+        for id in ids {
+            let n = &self.nodes[&id];
+            for dep in &n.deps {
+                if !self.nodes.contains_key(dep) {
+                    return Err(Fault::Msg(format!(
                         "verify: {} deps missing {}",
                         id.to_hex(),
-                        d.to_hex()
-                    ));
+                        dep.to_hex()
+                    )));
                 }
             }
-            let mut stack = n.deps.clone();
+            // Advisory edges do not order, so a loop of them is not a cycle.
+            let mut stack: Vec<WorkId> = n.blocking().collect();
             let mut seen = HashSet::new();
             while let Some(cur) = stack.pop() {
-                if cur == *id {
-                    return Err(format!("verify: cycle involving {}", id.to_hex()));
+                if cur == id {
+                    return Err(Fault::Cycle { node: id });
                 }
                 if !seen.insert(cur) {
                     continue;
                 }
                 if let Some(nn) = self.nodes.get(&cur) {
-                    stack.extend(nn.deps.iter().copied());
+                    stack.extend(nn.blocking());
                 }
             }
             // A parent that is not in the graph is not an error: prune drops
             // finished work and leaves its children as roots. A parent chain
             // that comes back to where it started is.
-            if !n.parent.is_zero() && self.parent_reaches(n.parent, *id) {
-                return Err(format!("verify: parent cycle involving {}", id.to_hex()));
+            if !n.parent.is_zero() && self.parent_reaches(n.parent, id) {
+                return Err(Fault::Msg(format!(
+                    "verify: parent cycle involving {}",
+                    id.to_hex()
+                )));
             }
         }
         Ok(())
@@ -1639,8 +1998,27 @@ impl WorkGraph {
             return Err(Absent::NoSnapshot(dir.to_path_buf()));
         }
         match crate::snap::read_bin(dir) {
-            Ok(_) => Ok(Self::load_dir(dir)),
+            Ok((next_seq, mint_seq, nodes)) => {
+                Ok(Self::from_loaded(dir, next_seq, mint_seq, nodes))
+            }
             Err(why) => Err(Absent::Unreadable(dir.to_path_buf(), why)),
+        }
+    }
+
+    fn from_loaded(dir: &Path, next_seq: u64, mint_seq: u64, nodes: Vec<WorkNode>) -> Self {
+        let mut map = HashMap::with_capacity_and_hasher(nodes.len(), WorkIdBuildHasher);
+        for node in nodes {
+            map.insert(node.id, node);
+        }
+        Self {
+            nodes: map,
+            ledger: VecDeque::new(),
+            next_seq,
+            mint_seq,
+            pruned_path: Some(dir.join(PRUNED_FILE)),
+            pruned_log: std::sync::OnceLock::new(),
+            dropped: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -1667,22 +2045,7 @@ impl WorkGraph {
     /// [`WorkGraph::open_dir`].
     pub fn load_dir(dir: &Path) -> Self {
         match crate::snap::read_bin(dir) {
-            Ok((next_seq, mint_seq, nodes)) => {
-                let mut g = Self {
-                    nodes: HashMap::new(),
-                    ledger: VecDeque::new(),
-                    next_seq,
-                    mint_seq,
-                    pruned_path: Some(dir.join(PRUNED_FILE)),
-                    pruned_log: std::sync::OnceLock::new(),
-                    dropped: Vec::new(),
-                    warnings: Vec::new(),
-                };
-                for node in nodes {
-                    g.nodes.insert(node.id, node);
-                }
-                g
-            }
+            Ok((next_seq, mint_seq, nodes)) => Self::from_loaded(dir, next_seq, mint_seq, nodes),
             Err(_) => Self::default(),
         }
     }
@@ -1726,9 +2089,20 @@ impl WorkGraph {
                 .write_all(fresh.concat().as_bytes());
         }
         let kept = every[every.len() - MAX_PRUNED..].join("\n") + "\n";
-        let tmp = dir.join("pruned.log.tmp");
-        std::fs::write(&tmp, kept)?;
-        std::fs::rename(tmp, path)
+        static PRUNE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = PRUNE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!("pruned.log.{}.{seq}.tmp", std::process::id()));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(kept.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, &path)
+        })();
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        write_res
     }
 }
 
@@ -2653,5 +3027,126 @@ mod tests {
             .claim_next(worker3, WorkRole::Unset, 1)
             .expect_err("no ready work");
         assert_eq!(no_work_err, "claim-next: no ready work");
+    }
+
+    #[test]
+    fn large_slack_saturates_without_overflow_or_truncation() {
+        let mut g = WorkGraph::default();
+        let a = id(1);
+        let b = id(2);
+        let actor = id(99);
+        g.upsert(
+            a,
+            WorkFields {
+                kind: WorkKind::Task,
+                status: WorkStatus::Ready,
+                role: WorkRole::General,
+                parent: WorkId::ZERO,
+                actor,
+                summary: "head",
+            },
+        )
+        .unwrap();
+        g.upsert(
+            b,
+            WorkFields {
+                kind: WorkKind::Task,
+                status: WorkStatus::Ready,
+                role: WorkRole::Implementor,
+                parent: WorkId::ZERO,
+                actor,
+                summary: "leaf",
+            },
+        )
+        .unwrap();
+        let view = g.ready_view_balanced(WorkRole::Implementor, id(10), usize::MAX);
+        assert_eq!(view.len(), 2);
+        assert_eq!(view[0].id, b);
+        let picked = g.select_balanced_ready(WorkRole::Implementor, id(10), usize::MAX);
+        assert_eq!(picked.unwrap().id, b);
+    }
+
+    #[test]
+    fn hrrn_prevents_starvation_of_old_shallow_node() {
+        let mut g = WorkGraph::default();
+        let old = id(1);
+        let chain_head = id(2);
+        let chain_tail = id(3);
+        let actor = id(99);
+        for (wid, summary) in [(old, "old"), (chain_head, "head"), (chain_tail, "tail")] {
+            g.upsert(
+                wid,
+                WorkFields {
+                    kind: WorkKind::Task,
+                    status: WorkStatus::Todo,
+                    role: WorkRole::Unset,
+                    parent: WorkId::ZERO,
+                    actor,
+                    summary,
+                },
+            )
+            .unwrap();
+        }
+        g.link_dep(chain_head, chain_tail, actor).unwrap();
+        // Backdate `old` by 600s so with aging_secs = 60 its response ratio is
+        // (1 + 10) * 1 = 11, overtaking fresh depth-1 chain_head (1 + 0) * 2 = 2.
+        let now = WorkGraph::now();
+        g.nodes.get_mut(&old).unwrap().updated_unix = now.saturating_sub(600);
+        g.nodes.get_mut(&chain_head).unwrap().updated_unix = now;
+
+        let plain = g.ready_view();
+        assert_eq!(plain[0].id, chain_head);
+        let aged = g.ready_view_hrrn(60);
+        assert_eq!(aged[0].id, old);
+    }
+
+    #[test]
+    fn fenced_heartbeat_rejects_wrong_actor_or_stale_gen_and_reports_leases() {
+        let mut g = WorkGraph::default();
+        let n = id(1);
+        let w1 = id(10);
+        let w2 = id(20);
+        g.upsert(
+            n,
+            WorkFields {
+                kind: WorkKind::Task,
+                status: WorkStatus::Todo,
+                role: WorkRole::Unset,
+                parent: WorkId::ZERO,
+                actor: w1,
+                summary: "fenced-work",
+            },
+        )
+        .unwrap();
+        let gen1 = g.claim(n, w1, None).unwrap();
+        assert_eq!(g.heartbeat(n, w1, gen1).unwrap(), gen1);
+        assert!(g.heartbeat(n, w2, gen1).is_err());
+        assert!(g.heartbeat(n, w1, gen1 + 1).is_err());
+        assert!(g.heartbeat(n, WorkId::ZERO, gen1).is_err());
+
+        let leases = g.lease_diagnostics(900);
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].id, n);
+        assert_eq!(leases[0].holder, w1);
+        assert!(!leases[0].stale);
+        assert!(leases[0].remaining_secs > 0);
+    }
+
+    /// A blocking cycle already stored is the same error a refused link
+    /// returns. Advisory edges are not part of that walk.
+    #[test]
+    fn verify_reports_a_stored_blocking_cycle() {
+        let mut g = WorkGraph::default();
+        let a = id(1);
+        let b = id(2);
+        upsert_ready(&mut g, a, "a");
+        upsert_ready(&mut g, b, "b");
+        g.link_edge(a, b, EdgeKind::Hard, id(9)).unwrap();
+        g.link_edge(b, a, EdgeKind::Advisory, id(9)).unwrap();
+        g.verify().expect("an advisory return is not a cycle");
+        g.nodes.get_mut(&a).unwrap().dep_kinds[0] = EdgeKind::Hard;
+        let err = g.verify().unwrap_err();
+        assert_eq!(err, Fault::Cycle { node: a });
+        assert_eq!(err.to_string(), format!("cycle involving {}", a.to_hex()));
     }
 }

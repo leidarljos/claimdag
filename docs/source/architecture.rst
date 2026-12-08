@@ -6,11 +6,11 @@ session.
 Law
 ===
 
--  The host process is the sole mutator.
--  The schema is claimdag's. This crate has no RPC surface.
--  Ids are 128-bit ``WorkId``. Kind, status, and role are closed enums.
--  Summary is the only open text field.
--  Terminal status is sticky. ``archive`` is a flag on a terminal node. The status field stays the terminal status it already had.
+- The host process is the sole mutator.
+- The schema is claimdag's. This crate has no RPC surface.
+- Ids are 128-bit ``WorkId``. Kind, status, and role are closed enums.
+- Summary is the only open text field.
+- Terminal status is sticky. ``archive`` is a flag on a terminal node. The status field stays the terminal status it already had.
 
 Session snapshot
 ================
@@ -48,9 +48,9 @@ Piece                     Role
 Disk
 ====
 
--  Write: atomic replace of ``$dir/work.bin`` (unpacked Cap'n).
--  Read: mmap ``work.bin``.
--  Default ``list`` and the pane show live nodes: a terminal node and an archived node stay out until the flag asks for them.
+- Write: atomic replace of ``$dir/work.bin`` (unpacked Cap'n).
+- Read: mmap ``work.bin``.
+- Default ``list`` and the pane show live nodes: a terminal node and an archived node stay out until the flag asks for them.
 
 The directory layout is the :doc:`directory how-to <howto-dir>`.
 

@@ -3,7 +3,10 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use claimdag::{WorkFields, WorkGraph, WorkId, WorkKind, WorkNode, WorkRole, WorkStatus};
+use claimdag::{
+    EdgeKind, Fault, WorkFields, WorkGraph, WorkId, WorkKind, WorkNode, WorkRole, WorkStatus,
+    CYCLE_EXIT,
+};
 use clap::{CommandFactory, Parser, Subcommand};
 
 #[derive(Parser)]
@@ -12,7 +15,7 @@ use clap::{CommandFactory, Parser, Subcommand};
     version,
     about = "CAS claim and complete on a DAG",
     disable_help_subcommand = true,
-    after_help = "Exit status is 0 when the verb ran, 1 when it was refused, and 2 when the arguments could not be read. A refusal names the node, who holds it and the unix second that holder was last written when those apply, and the command that resolves it."
+    after_help = "Exit status is 0 when the verb ran, 1 when it was refused, 2 when the arguments could not be read, and 3 when a link would close a cycle. A refusal names the node, who holds it and the unix second that holder was last written when those apply, and the command that resolves it."
 )]
 struct Cli {
     /// Directory with work.bin (else CLAIMDAG_DIR, else
@@ -40,11 +43,17 @@ enum Cmd {
         /// Machine JSON (TUI and hosts). Default is text lines.
         #[arg(long)]
         json: bool,
+        /// Binary Cap'n Proto Snap wire output on stdout.
+        #[arg(long)]
+        capnp: bool,
     },
     /// Print one node by 32-hex id.
     Get {
         /// 32-hex node id.
         id: String,
+        /// Binary Cap'n Proto Node wire output on stdout.
+        #[arg(long)]
+        capnp: bool,
     },
     /// Create or update a node. Omit --id to mint.
     Upsert {
@@ -95,9 +104,15 @@ enum Cmd {
         /// Order by balanced suitability and worker dispersion rather than static depth.
         #[arg(long)]
         balanced: bool,
+        /// Anti-starvation HRRN aging horizon in seconds (overrides static depth ordering).
+        #[arg(long)]
+        aging: Option<u64>,
         /// Machine JSON (default is text lines).
         #[arg(long)]
         json: bool,
+        /// Binary Cap'n Proto Snap wire output on stdout.
+        #[arg(long)]
+        capnp: bool,
     },
     /// Atomically claim the best available ready node with load-balanced selection.
     ClaimNext {
@@ -140,6 +155,32 @@ enum Cmd {
         #[arg(long, default_value = "00000000000000000000000000000000")]
         actor: String,
     },
+    /// Strict Kleppmann-fenced lease heartbeat (requires matching --actor and --gen).
+    Heartbeat {
+        /// 32-hex node id.
+        id: String,
+        /// Current holder actor id (32 hex).
+        #[arg(long)]
+        actor: String,
+        /// Fencing generation returned by claim.
+        #[arg(long)]
+        gen: u64,
+    },
+    /// CPM schedule analysis: ES/EF/LS/LF, total/free float, waves, Brent W/D, critical path, redundant edges.
+    Schedule {
+        /// Machine JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Live lease diagnostics for all claimed/running nodes with TTL remaining and stale status.
+    Leases {
+        /// Lease window in seconds.
+        #[arg(long, default_value_t = claimdag::DEFAULT_LEASE_SECS)]
+        lease: u64,
+        /// Machine JSON output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Hand one claim back on purpose: ready again, assignee cleared, generation moved.
     /// The way off a claim before the work is terminal. A holder that stops without this stays busy until the lease runs out and cannot claim anything else meanwhile. --actor names the holder. With none, the call still hands the claim back. It records a warning on stderr and in warn.log. The warning is allow, warn, and no-actor, separated by tabs. An actor who is not the holder is recorded the same way, with not-assignee. The call still hands the claim back. --force hands the claim back whoever holds it and appends a line to forced.log instead of that warning.
     Release {
@@ -169,17 +210,20 @@ enum Cmd {
         #[arg(long, default_value_t = claimdag::DEFAULT_LEASE_SECS)]
         lease: u64,
     },
-    /// Add a boolean hard dependency (parent before child).
+    /// Record an edge (parent before child). hard, needs, pin and history block; advisory is recorded and does not.
     Link {
-        /// 32-hex id of the dependency that must finish first.
+        /// 32-hex id of the dependency. A blocking kind waits until it is done.
         parent: String,
         /// 32-hex id of the dependent node.
         child: String,
+        /// hard, needs, pin, history, or advisory.
+        #[arg(long, default_value = "hard")]
+        kind: String,
         /// Caller actor id (32 hex).
         #[arg(long, default_value = "00000000000000000000000000000000")]
         actor: String,
     },
-    /// Drop a boolean hard dependency. Missing edge is ok.
+    /// Drop an edge. Missing edge is ok.
     Unlink {
         /// 32-hex id of the dependency.
         parent: String,
@@ -224,6 +268,11 @@ enum Cmd {
 /// Characters in a work id. `WorkId` is two `u64`s, printed as 16 hex
 /// characters each, and `WorkId::from_hex` accepts that width only.
 const ID_HEX_CHARS: usize = 16 + 16;
+
+fn parse_edge_kind(raw: &str) -> Result<EdgeKind, String> {
+    EdgeKind::parse_str(raw)
+        .ok_or_else(|| format!("bad kind {raw}: expected hard, needs, pin, history, or advisory"))
+}
 
 fn parse_kind(raw: &str) -> Result<WorkKind, String> {
     WorkKind::parse_str(raw)
@@ -428,7 +477,8 @@ fn print_get(n: &WorkNode) {
     } else {
         n.deps
             .iter()
-            .map(|d| d.to_hex())
+            .enumerate()
+            .map(|(i, d)| format!("{} {}", d.to_hex(), n.kind_at(i).as_str()))
             .collect::<Vec<_>>()
             .join(" ")
     };
@@ -498,15 +548,23 @@ fn log_forced(
 /// nothing to create, so an absent graph is something it has to say rather
 /// than something it can answer around.
 fn reads_only(cmd: &Cmd) -> bool {
-    matches!(cmd, Cmd::List { .. } | Cmd::Get { .. } | Cmd::Ready { .. })
+    matches!(
+        cmd,
+        Cmd::List { .. }
+            | Cmd::Get { .. }
+            | Cmd::Ready { .. }
+            | Cmd::Schedule { .. }
+            | Cmd::Leases { .. }
+    )
 }
 
 fn main() {
     if let Err(e) = run() {
         eprintln!("{e}");
-        // Refusals exit 1. Clap exits 2 itself when it cannot read the
+        // Refusals exit 1, except a link that would close a cycle, which
+        // exits CYCLE_EXIT. Clap exits 2 itself when it cannot read the
         // arguments, which is clap 4's default for a parse error. `--help`
-        // states both.
+        // states each of these.
         std::process::exit(1);
     }
 }
@@ -572,6 +630,7 @@ fn run() -> Result<(), String> {
             archived,
             all,
             json,
+            capnp,
         } => {
             let (show_terminal, show_archived) = if all {
                 (true, true)
@@ -579,7 +638,13 @@ fn run() -> Result<(), String> {
                 (terminal, archived)
             };
             let nodes = g.list_view(show_terminal, show_archived);
-            if json {
+            if capnp {
+                use std::io::Write;
+                let bytes = claimdag::encode_nodes_capnp(&nodes)?;
+                let mut stdout = std::io::stdout().lock();
+                stdout.write_all(&bytes).map_err(|e| e.to_string())?;
+                stdout.flush().map_err(|e| e.to_string())?;
+            } else if json {
                 print_list_json(&nodes)?;
             } else {
                 for n in nodes {
@@ -587,12 +652,20 @@ fn run() -> Result<(), String> {
                 }
             }
         }
-        Cmd::Get { id } => {
+        Cmd::Get { id, capnp } => {
             let id = parse_id(&id, &g)?;
             let n = g
                 .get(id)
                 .ok_or_else(|| format!("get: unknown id {}. claimdag list --all", id.to_hex()))?;
-            print_get(n);
+            if capnp {
+                use std::io::Write;
+                let bytes = claimdag::encode_node_capnp(n)?;
+                let mut stdout = std::io::stdout().lock();
+                stdout.write_all(&bytes).map_err(|e| e.to_string())?;
+                stdout.flush().map_err(|e| e.to_string())?;
+            } else {
+                print_get(n);
+            }
         }
         Cmd::Upsert {
             id,
@@ -652,19 +725,31 @@ fn run() -> Result<(), String> {
             assignee,
             slack,
             balanced,
+            aging,
             json,
+            capnp,
         } => {
             let role = parse_role(&role)?;
             let assignee = parse_id(&assignee, &g)?;
-            let nodes = if balanced || role != WorkRole::Unset || !assignee.is_zero() {
+            let nodes = if let Some(aging_secs) = aging {
+                g.ready_view_hrrn(aging_secs)
+            } else if balanced || role != WorkRole::Unset || !assignee.is_zero() {
                 g.ready_view_balanced(role, assignee, slack)
             } else {
                 g.ready_view()
             };
-            // One walk for every row. The view sorts by its own pass over
-            // the same depth; this one is what the seat reads.
-            let depth = g.critical_depth();
-            print_ready(&nodes, &depth, json)?;
+            if capnp {
+                use std::io::Write;
+                let bytes = claimdag::encode_nodes_capnp(&nodes)?;
+                let mut stdout = std::io::stdout().lock();
+                stdout.write_all(&bytes).map_err(|e| e.to_string())?;
+                stdout.flush().map_err(|e| e.to_string())?;
+            } else {
+                // One walk for every row. The view sorts by its own pass over
+                // the same depth; this one is what the seat reads.
+                let depth = g.critical_depth();
+                print_ready(&nodes, &depth, json)?;
+            }
         }
         Cmd::ClaimNext {
             assignee,
@@ -715,6 +800,121 @@ fn run() -> Result<(), String> {
             g.save_dir(&dir)?;
             println!("gen={cas}");
         }
+        Cmd::Heartbeat { id, actor, gen } => {
+            let id = parse_id(&id, &g)?;
+            let actor = parse_id(&actor, &g)?;
+            let cas = g.heartbeat(id, actor, gen)?;
+            g.save_dir(&dir)?;
+            println!("gen={cas}");
+        }
+        Cmd::Schedule { json } => {
+            let rep = g.schedule_report();
+            if json {
+                let payload = serde_json::json!({
+                    "total_work": rep.total_work,
+                    "makespan": rep.makespan,
+                    "work_span_ratio": rep.work_span_ratio,
+                    "max_parallelism": rep.max_parallelism,
+                    "critical_path": rep.critical_path.iter().map(|id| id.to_hex()).collect::<Vec<_>>(),
+                    "waves": rep.waves.iter().map(|w| w.iter().map(|id| id.to_hex()).collect::<Vec<_>>()).collect::<Vec<_>>(),
+                    "redundant_edges": rep.redundant_edges.iter().map(|(u, v)| [u.to_hex(), v.to_hex()]).collect::<Vec<_>>(),
+                    "nodes": rep.nodes.iter().map(|n| serde_json::json!({
+                        "id": n.id.to_hex(),
+                        "summary": n.summary,
+                        "es": n.es,
+                        "ef": n.ef,
+                        "ls": n.ls,
+                        "lf": n.lf,
+                        "total_float": n.total_float,
+                        "free_float": n.free_float,
+                        "critical": n.critical,
+                        "wave": n.wave,
+                    })).collect::<Vec<_>>(),
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "work={} makespan={} w_over_d={:.2} max_parallelism={} redundant_edges={}",
+                    rep.total_work,
+                    rep.makespan,
+                    rep.work_span_ratio,
+                    rep.max_parallelism,
+                    rep.redundant_edges.len()
+                );
+                if !rep.critical_path.is_empty() {
+                    let cp: Vec<String> = rep
+                        .critical_path
+                        .iter()
+                        .map(|id| id.to_hex()[..8].to_string())
+                        .collect();
+                    println!("critical_path  {}", cp.join(" -> "));
+                }
+                for n in &rep.nodes {
+                    let tag = if n.critical { "CRIT" } else { "    " };
+                    println!(
+                        "w={}  {}  {}  es={} ef={} ls={} lf={} tf={} ff={}  {}",
+                        n.wave,
+                        tag,
+                        n.id.to_hex(),
+                        n.es,
+                        n.ef,
+                        n.ls,
+                        n.lf,
+                        n.total_float,
+                        n.free_float,
+                        n.summary
+                    );
+                }
+                for (u, v) in &rep.redundant_edges {
+                    println!("redundant  {} -> {}", u.to_hex(), v.to_hex());
+                }
+            }
+        }
+        Cmd::Leases { lease, json } => {
+            let rows = g.lease_diagnostics(lease);
+            if json {
+                let payload: Vec<serde_json::Value> = rows
+                    .iter()
+                    .map(|r| {
+                        serde_json::json!({
+                            "id": r.id.to_hex(),
+                            "status": r.status,
+                            "holder": r.holder.to_hex(),
+                            "cas_gen": r.cas_gen,
+                            "updated_unix": r.updated_unix,
+                            "elapsed_secs": r.elapsed_secs,
+                            "remaining_secs": r.remaining_secs,
+                            "stale": r.stale,
+                            "summary": r.summary,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                );
+            } else if rows.is_empty() {
+                println!("none");
+            } else {
+                for r in &rows {
+                    let flag = if r.stale { "STALE" } else { "live" };
+                    println!(
+                        "{}  {}  {}  holder={}  gen={}  elapsed={}s  rem={}s  {}",
+                        r.id.to_hex(),
+                        r.status,
+                        flag,
+                        &r.holder.to_hex()[..8],
+                        r.cas_gen,
+                        r.elapsed_secs,
+                        r.remaining_secs,
+                        r.summary
+                    );
+                }
+            }
+        }
         Cmd::Release { id, actor, force } => {
             let id = parse_id(&id, &g)?;
             let cas = if force {
@@ -758,12 +958,21 @@ fn run() -> Result<(), String> {
         Cmd::Link {
             parent,
             child,
+            kind,
             actor,
         } => {
+            let kind = parse_edge_kind(&kind)?;
             let parent = parse_id(&parent, &g)?;
             let child = parse_id(&child, &g)?;
             let actor = parse_id(&actor, &g)?;
-            g.link_dep(parent, child, actor)?;
+            match g.link_edge(parent, child, kind, actor) {
+                Ok(()) => {}
+                Err(err @ Fault::Cycle { .. }) => {
+                    eprintln!("{err}");
+                    std::process::exit(CYCLE_EXIT);
+                }
+                Err(Fault::Msg(err)) => return Err(err),
+            }
             g.save_dir(&dir)?;
             println!("{}  {}", parent.to_hex(), child.to_hex());
         }
