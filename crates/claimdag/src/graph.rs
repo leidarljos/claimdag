@@ -1021,6 +1021,37 @@ impl WorkGraph {
         keyed.into_iter().map(|(_, _, _, n)| n).collect()
     }
 
+    /// Anti-starvation ready queue using Highest Response Ratio Next (HRRN):
+    /// priority `score = (1.0 + wait_secs / aging_secs) * (1.0 + critical_depth)`.
+    ///
+    /// Preserves critical-path urgency when work is fresh while guaranteeing
+    /// that long-waiting shallow nodes eventually overtake newly arriving deep
+    /// chains and never starve.
+    #[must_use]
+    pub fn ready_view_hrrn(&self, aging_secs: u64) -> Vec<&WorkNode> {
+        let now = Self::now();
+        let aging = aging_secs.max(1) as f64;
+        let (nodes_vec, depths) = self.critical_depth_indexed();
+        let mut keyed: Vec<(f64, u32, u64, WorkId, &WorkNode)> = Vec::new();
+        for (node, d) in nodes_vec.into_iter().zip(depths) {
+            if !node.archived
+                && matches!(node.status, WorkStatus::Ready | WorkStatus::Todo)
+                && self.deps_satisfied(node)
+            {
+                let wait = now.saturating_sub(node.updated_unix) as f64;
+                let response_ratio = (1.0 + wait / aging) * (1.0 + f64::from(d));
+                keyed.push((response_ratio, d, node.updated_unix, node.id, node));
+            }
+        }
+        keyed.sort_unstable_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        keyed.into_iter().map(|(_, _, _, _, n)| n).collect()
+    }
+
     /// Ready nodes ordered by balanced suitability for `(role, assignee)`:
     /// 1. Critical depth slack bands: candidates within `slack` of the maximum
     ///    critical depth form Band 0, preserving critical-path progress.
@@ -1493,6 +1524,87 @@ impl WorkGraph {
             .ok_or_else(|| unknown_id("renew", id))?;
         node.updated_unix = Self::now();
         Ok(node.cas_gen)
+    }
+
+    /// Strict Kleppmann-fenced lease heartbeat: refuses unless `actor` is
+    /// non-zero, matches the current holder, `expected_gen` matches the stored
+    /// `cas_gen`, and the node is `Claimed` or `Running`.
+    ///
+    /// Unlike [`Self::renew`], a stale or mismatched worker is strictly
+    /// refused and cannot extend another holder's lease.
+    pub fn heartbeat(
+        &mut self,
+        id: WorkId,
+        actor: WorkId,
+        expected_gen: u64,
+    ) -> Result<u64, String> {
+        if id.is_zero() {
+            return Err("heartbeat: zero id".into());
+        }
+        if actor.is_zero() {
+            return Err("heartbeat: actor is required".into());
+        }
+        let node = self
+            .nodes
+            .get_mut(&id)
+            .ok_or_else(|| unknown_id("heartbeat", id))?;
+        if !matches!(node.status, WorkStatus::Claimed | WorkStatus::Running) {
+            return Err(format!("heartbeat: status {}", node.status.as_str()));
+        }
+        if node.assignee != actor {
+            return Err(format!(
+                "heartbeat: holder mismatch. node {} is held by {}, not {}",
+                node.id.to_hex(),
+                node.assignee.to_hex(),
+                actor.to_hex()
+            ));
+        }
+        if node.cas_gen != expected_gen {
+            return Err(format!(
+                "heartbeat: gen mismatch. node {} is generation {}, got {}",
+                node.id.to_hex(),
+                node.cas_gen,
+                expected_gen
+            ));
+        }
+        node.updated_unix = Self::now();
+        let gen_val = node.cas_gen;
+        self.push_ledger(id, actor, "heartbeat");
+        Ok(gen_val)
+    }
+
+    /// Live lease diagnostics for every currently `Claimed` or `Running` node,
+    /// sorted by elapsed quiet time descending (most urgent / stale first).
+    #[must_use]
+    pub fn lease_diagnostics(&self, lease_secs: u64) -> Vec<crate::cpm::LeaseStatus> {
+        let now = Self::now();
+        let mut rows: Vec<crate::cpm::LeaseStatus> = self
+            .nodes
+            .values()
+            .filter(|n| matches!(n.status, WorkStatus::Claimed | WorkStatus::Running))
+            .map(|n| {
+                let elapsed_secs = now.saturating_sub(n.updated_unix);
+                let remaining_secs = lease_secs.saturating_sub(elapsed_secs);
+                let stale = elapsed_secs >= lease_secs;
+                crate::cpm::LeaseStatus {
+                    id: n.id,
+                    status: n.status.as_str(),
+                    holder: n.assignee,
+                    cas_gen: n.cas_gen,
+                    updated_unix: n.updated_unix,
+                    elapsed_secs,
+                    remaining_secs,
+                    stale,
+                    summary: n.summary.clone(),
+                }
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            b.elapsed_secs
+                .cmp(&a.elapsed_secs)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        rows
     }
 
     pub fn set_running(&mut self, id: WorkId, actor: WorkId) -> Result<(), String> {
@@ -2812,5 +2924,71 @@ mod tests {
         assert_eq!(view[0].id, b);
         let picked = g.select_balanced_ready(WorkRole::Implementor, id(10), usize::MAX);
         assert_eq!(picked.unwrap().id, b);
+    }
+
+    #[test]
+    fn hrrn_prevents_starvation_of_old_shallow_node() {
+        let mut g = WorkGraph::default();
+        let old = id(1);
+        let chain_head = id(2);
+        let chain_tail = id(3);
+        let actor = id(99);
+        for (wid, summary) in [(old, "old"), (chain_head, "head"), (chain_tail, "tail")] {
+            g.upsert(
+                wid,
+                WorkFields {
+                    kind: WorkKind::Task,
+                    status: WorkStatus::Todo,
+                    role: WorkRole::Unset,
+                    parent: WorkId::ZERO,
+                    actor,
+                    summary,
+                },
+            )
+            .unwrap();
+        }
+        g.link_dep(chain_head, chain_tail, actor).unwrap();
+        // Backdate `old` by 600s so with aging_secs = 60 its response ratio is
+        // (1 + 10) * 1 = 11, overtaking fresh depth-1 chain_head (1 + 0) * 2 = 2.
+        let now = WorkGraph::now();
+        g.nodes.get_mut(&old).unwrap().updated_unix = now.saturating_sub(600);
+        g.nodes.get_mut(&chain_head).unwrap().updated_unix = now;
+
+        let plain = g.ready_view();
+        assert_eq!(plain[0].id, chain_head);
+        let aged = g.ready_view_hrrn(60);
+        assert_eq!(aged[0].id, old);
+    }
+
+    #[test]
+    fn fenced_heartbeat_rejects_wrong_actor_or_stale_gen_and_reports_leases() {
+        let mut g = WorkGraph::default();
+        let n = id(1);
+        let w1 = id(10);
+        let w2 = id(20);
+        g.upsert(
+            n,
+            WorkFields {
+                kind: WorkKind::Task,
+                status: WorkStatus::Todo,
+                role: WorkRole::Unset,
+                parent: WorkId::ZERO,
+                actor: w1,
+                summary: "fenced-work",
+            },
+        )
+        .unwrap();
+        let gen1 = g.claim(n, w1, None).unwrap();
+        assert_eq!(g.heartbeat(n, w1, gen1).unwrap(), gen1);
+        assert!(g.heartbeat(n, w2, gen1).is_err());
+        assert!(g.heartbeat(n, w1, gen1 + 1).is_err());
+        assert!(g.heartbeat(n, WorkId::ZERO, gen1).is_err());
+
+        let leases = g.lease_diagnostics(900);
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].id, n);
+        assert_eq!(leases[0].holder, w1);
+        assert!(!leases[0].stale);
+        assert!(leases[0].remaining_secs > 0);
     }
 }

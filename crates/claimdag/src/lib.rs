@@ -4,12 +4,14 @@
 //! `work.bin` (mmap).
 
 mod claimdag_capnp;
+mod cpm;
 mod graph;
 mod id;
 mod label;
 mod seat;
 mod snap;
 
+pub use cpm::{LeaseStatus, NodeSchedule, ScheduleReport};
 pub use graph::DEFAULT_LEASE_SECS;
 pub use graph::{
     role_affinity_tier, Absent, WorkFields, WorkGraph, WorkKind, WorkLedgerEntry, WorkNode,
