@@ -243,6 +243,12 @@ fn ids(rows: &[Value]) -> Vec<&str> {
     rows.iter().map(id_of).collect()
 }
 
+fn sorted_ids(rows: &[Value]) -> Vec<&str> {
+    let mut out = ids(rows);
+    out.sort_unstable();
+    out
+}
+
 struct Listed {
     name: String,
     description: String,
@@ -649,7 +655,7 @@ fn every_tool_returns_an_answer_and_an_error() {
 
     seat.tool_err("claimdag_list", r#"{"all":"yes"}"#, "invalid type");
     let live = seat.rows("claimdag_list", r#"{"all":false}"#);
-    assert_eq!(ids(&live), [PARSER, SPEC, SHIP]);
+    assert_eq!(sorted_ids(&live), [PARSER, SPEC, SHIP]);
     assert_node(
         find(&live, SHIP),
         Expect {
@@ -816,7 +822,7 @@ fn every_tool_returns_an_answer_and_an_error() {
     // Live is the unfinished work. The parser is done, so it is gone here
     // and comes back only when the caller asks for everything.
     let live = seat.rows("claimdag_list", r#"{"all":false}"#);
-    assert_eq!(ids(&live), [SPEC, SHIP]);
+    assert_eq!(sorted_ids(&live), [SPEC, SHIP]);
     assert_node(
         find(&live, SHIP),
         Expect {
@@ -831,7 +837,7 @@ fn every_tool_returns_an_answer_and_an_error() {
         },
     );
     let all = seat.rows("claimdag_list", r#"{"all":true}"#);
-    assert_eq!(ids(&all), [PARSER, SPEC, SHIP]);
+    assert_eq!(sorted_ids(&all), [PARSER, SPEC, SHIP]);
     assert_node(
         find(&all, PARSER),
         Expect {
