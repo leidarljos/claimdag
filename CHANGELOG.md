@@ -4,6 +4,13 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 
 <!-- towncrier release notes start -->
 
+## 0.10.0 (2026-12-08)
+
+### Features
+
+- Harden atomic snapshot writes and lock retries, adopt CSR adjacency and batched ready scheduling, and add CPM scheduling, transitive reduction, HRRN anti-starvation, fenced lease diagnostics, and Cap'n Proto CLI output.
+
+
 ## 0.9.1 (2026-11-18)
 
 ### Fixes

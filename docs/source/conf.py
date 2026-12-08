@@ -15,8 +15,8 @@ copyright = "claimdag developers"
 author = "claimdag developers"
 # cog writes these from [workspace.package] version in the workspace Cargo.toml.
 # [[[cog import claimdag_version as v; cog.out(v.sphinx_lines()) ]]]
-release = "0.9.1"
-version = "0.9"
+release = "0.10.0"
+version = "0.10"
 # [[[end]]]
 
 extensions = [
@@ -55,8 +55,6 @@ html_theme_options = {
     "accent_color": "gold",
     "color_mode": "auto",
     "dark_code": True,
-    "open_in_chatgpt": False,
-    "open_in_claude": False,
     "github_url": "https://github.com/leidarljos/claimdag",
     "og_image_url": _OG_IMAGE,
     "nav_links": [

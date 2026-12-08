@@ -6,6 +6,15 @@ The :doc:`reference <reference>` is the current command line. The
 
 Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 
+0.10.0 (2026-12-08)
+===================
+
+### Features
+
+- Harden atomic snapshot writes and lock retries, adopt CSR adjacency and batched ready scheduling, and add CPM scheduling, transitive reduction, HRRN anti-starvation, fenced lease diagnostics, and Cap'n Proto CLI output.
+
+.. _section-1:
+
 0.9.1 (2026-11-18)
 ==================
 
@@ -34,7 +43,7 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 - ``claimdag complete --help`` and ``claimdag release --help`` now render their long descriptions as compact paragraphs instead of one sentence per paragraph.
 - ``getting-started.org`` now shows the ``gen=2`` and ``none`` outputs from ``renew`` and ``reclaim --lease 60`` and clarifies why ``complete --gen 2`` succeeds in the next step.
 
-.. _section-1:
+.. _section-2:
 
 0.9.0 (2026-11-18)
 ==================
@@ -110,7 +119,7 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 - claimdag-mcp builds on rmcp 3.9.0, which covers RUSTSEC-2026-0457, RUSTSEC-2026-0461 and RUSTSEC-2026-0462, so ``cargo deny check`` passes.
   The server returns ``ServerConfig``, the name rmcp 3.9.0 uses in place of the deprecated ``ServerInfo`` alias.
 
-.. _section-2:
+.. _section-3:
 
 0.8.0 (2026-10-20)
 ==================
@@ -153,7 +162,7 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
   0700 and refuses one another user owns, by name. A directory named by
   ``CLAIMDAG_DIR`` or ``--dir`` is used as given, whoever owns it.
 
-.. _section-3:
+.. _section-4:
 
 0.7.1 (2026-10-10)
 ==================
@@ -163,7 +172,7 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 - The how-to says how several workers take work at once, and its list of
   tools names ``claimdag_ready_balanced`` and ``claimdag_claim_next``.
 
-.. _section-4:
+.. _section-5:
 
 0.7.0 (2026-10-09)
 ==================
@@ -174,7 +183,7 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
   passes it back. Omitting ``--gen`` skips the check, so a reclaimed node
   can still be finished.
 
-.. _section-5:
+.. _section-6:
 
 0.6.2 (2026-09-20)
 ==================
@@ -182,7 +191,7 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 - The how-to names the tools the server serves; ``claimdag_complete`` is
   titled as what it does; the architecture page names the ratatui pane.
 
-.. _section-6:
+.. _section-7:
 
 0.6.0 (2026-09-12)
 ==================
@@ -191,7 +200,7 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
   back to ready with the generation moved, so a tracker id that maps to
   one node can be sat on again. The ledger keeps the earlier completion.
 
-.. _section-7:
+.. _section-8:
 
 0.5.0 (2026-09-12)
 ==================
@@ -201,7 +210,7 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
   generation moved. A holder that stops without it stays busy until the
   lease runs out.
 
-.. _section-8:
+.. _section-9:
 
 0.4.0 (2026-09-12)
 ==================
@@ -219,7 +228,7 @@ What a user gets:
   with one key.
 - A documentation site at https://leidarljos.github.io/claimdag/.
 
-.. _section-9:
+.. _section-10:
 
 0.3.0
 =====
