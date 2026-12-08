@@ -16,9 +16,13 @@ use std::time::{Duration, Instant};
 /// call a second instead of stalling every seat behind it.
 const WAIT: Duration = Duration::from_secs(1);
 
-/// How long a waiting writer sleeps between tries. Under a quarter of the
-/// median section, so a freed lock sits idle less than a quarter of a
-/// section before the next writer has it; each try is one `flock` call.
+/// Initial and ceiling backoff sleeps for contended `flock` retries
+/// (Mellor-Crummey & Scott, TOCS 1991, doi:10.1145/103727.103729): short
+/// critical sections acquire quickly without burning a full millisecond, while
+/// sustained contention backs off to at most 1 ms with per-PID jitter.
+const RETRY_MIN_US: u64 = 50;
+const RETRY_MAX_US: u64 = 1_000;
+#[cfg(test)]
 const RETRY: Duration = Duration::from_millis(1);
 
 /// The lock, released on drop. While it is held the file holds this
@@ -60,16 +64,25 @@ pub fn lock_dir(dir: &Path) -> Result<Lock, String> {
         .open(&path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let started = Instant::now();
+    let mut backoff_us = RETRY_MIN_US;
+    let pid_jitter = u64::from(std::process::id() % 32);
     // SAFETY: flock on a descriptor this function owns, then the Lock does.
     while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
         if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
             return Err(format!("{}: {err}", path.display()));
         }
-        if started.elapsed() >= WAIT {
+        let elapsed = started.elapsed();
+        if elapsed >= WAIT {
             return Err(held(&path));
         }
-        std::thread::sleep(RETRY);
+        let sleep = Duration::from_micros((backoff_us + pid_jitter).min(RETRY_MAX_US))
+            .min(WAIT.saturating_sub(elapsed));
+        std::thread::sleep(sleep);
+        backoff_us = (backoff_us.saturating_mul(2)).min(RETRY_MAX_US);
     }
     // The pid only names the holder to a waiter: the lock is held whether or
     // not it was written.

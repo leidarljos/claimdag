@@ -25,6 +25,72 @@ The host process is the sole mutator. Snapshot is unpacked Cap'n =work.bin= (mma
 
 Each name is what a downstream crate writes after =claimdag::=.
 
+** LeaseStatus
+
+#+begin_src rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseStatus
+#+end_src
+
+Live lease diagnostic row for one currently claimed or running node.
+
+
+Fields:
+
+- =pub id: WorkId=
+- =pub status: &'static str=
+- =pub holder: WorkId=
+- =pub cas_gen: u64=
+- =pub updated_unix: u64=
+- =pub elapsed_secs: u64=
+- =pub remaining_secs: u64=
+- =pub stale: bool=
+- =pub summary: String=
+
+** NodeSchedule
+
+#+begin_src rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeSchedule
+#+end_src
+
+CPM schedule metrics for one active (unfinished, unarchived) work node.
+
+
+Fields:
+
+- =pub id: WorkId=
+- =pub summary: String=
+- =pub es: u32=: Earliest start time (unit-duration hops from roots).
+- =pub ef: u32=: Earliest finish time (=es + 1=).
+- =pub ls: u32=: Latest start time without delaying the overall makespan.
+- =pub lf: u32=: Latest finish time without delaying the overall makespan.
+- =pub total_float: u32=: Total float (=ls - es=): maximum delay before slipping the makespan.
+- =pub free_float: u32=: Free float: maximum delay before slipping any immediate successor's =es=.
+- =pub critical: bool=: Whether this node sits on a critical path (~total_float == 0~).
+- =pub wave: u32=: Topological execution wave index (equals =es=).
+
+** ScheduleReport
+
+#+begin_src rust
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduleReport
+#+end_src
+
+Complete CPM schedule report over all active (unfinished, unarchived) nodes.
+
+
+Fields:
+
+- =pub total_work: usize=: Total active work count (=W=).
+- =pub makespan: u32=: Critical path length / span (=D=), in unit steps.
+- =pub work_span_ratio: f64=: Average parallelism bound =W / D= (Brent's theorem lower bound on speedup).
+- =pub max_parallelism: usize=: Maximum concurrent width across all topological waves.
+- =pub waves: Vec<Vec<WorkId>>=: Topological execution waves (=waves[w]= holds node IDs starting at wave =w=).
+- =pub critical_path: Vec<WorkId>=: One deterministic longest critical path (root to sink).
+- =pub nodes: Vec<NodeSchedule>=: Per-node CPM schedule metrics sorted by =(wave, total_float, id)=.
+- =pub redundant_edges: Vec<(WorkId, WorkId)>=: Transitive-reduction redundant edges =(parent, child)= where =parent= already reaches =child= via a path of length >= 2.
+
 ** role_affinity_tier
 
 #+begin_src rust
@@ -141,6 +207,16 @@ Fields:
 #[derive(Debug, Default)]
 pub struct WorkGraph
 #+end_src
+
+*** WorkGraph::schedule_report
+
+#+begin_src rust
+#[must_use]
+pub fn schedule_report(&self) -> ScheduleReport
+#+end_src
+
+Compute full CPM schedule (=ES=, =EF=, =LS=, =LF=, total float, free float, critical path, topological waves, Brent =W/D= ratio, and Aho-Garey-Ullman transitive reduction redundant edges) over all active (non-terminal, non-archived) nodes.
+
 
 *** WorkGraph::now
 
@@ -269,6 +345,18 @@ pub fn ready_view(&self) -> Vec<&WorkNode>
 The nodes a seat may take right now: unblocked and unfinished, the predicate =claim= enforces. Deepest chain first, then most recently touched, then id.
 
 
+*** WorkGraph::ready_view_hrrn
+
+#+begin_src rust
+#[must_use]
+pub fn ready_view_hrrn(&self, aging_secs: u64) -> Vec<&WorkNode>
+#+end_src
+
+Anti-starvation ready queue using Highest Response Ratio Next (HRRN): priority ~score = (1.0 + wait_secs / aging_secs) * (1.0 + critical_depth)~.
+
+Preserves critical-path urgency when work is fresh while guaranteeing that long-waiting shallow nodes eventually overtake newly arriving deep chains and never starve.
+
+
 *** WorkGraph::ready_view_balanced
 
 #+begin_src rust
@@ -376,6 +464,32 @@ pub fn renew(&mut self, id: WorkId, actor: WorkId) -> Result<u64, String>
 #+end_src
 
 Move the lease forward. The generation stays: a renewal keeps the same owner.
+
+
+*** WorkGraph::heartbeat
+
+#+begin_src rust
+pub fn heartbeat(
+        &mut self,
+        id: WorkId,
+        actor: WorkId,
+        expected_gen: u64,
+    ) -> Result<u64, String>
+#+end_src
+
+Strict Kleppmann-fenced lease heartbeat: refuses unless =actor= is non-zero, matches the current holder, =expected_gen= matches the stored =cas_gen=, and the node is =Claimed= or =Running=.
+
+Unlike =Self::renew=, a stale or mismatched worker is strictly refused and cannot extend another holder's lease.
+
+
+*** WorkGraph::lease_diagnostics
+
+#+begin_src rust
+#[must_use]
+pub fn lease_diagnostics(&self, lease_secs: u64) -> Vec<crate::cpm::LeaseStatus>
+#+end_src
+
+Live lease diagnostics for every currently =Claimed= or =Running= node, sorted by elapsed quiet time descending (most urgent / stale first).
 
 
 *** WorkGraph::set_running
@@ -825,6 +939,48 @@ Move the graph in use into the first default, when the defaults picked a later o
 Fails when either directory cannot be made or locked, or a file in it cannot be moved.
 
 
+** decode_node_capnp
+
+#+begin_src rust
+pub fn decode_node_capnp(bytes: &[u8]) -> Result<WorkNode, String>
+#+end_src
+
+Decode a single binary Cap'n Proto =Node= message.
+
+
+** decode_nodes_capnp
+
+#+begin_src rust
+pub fn decode_nodes_capnp(bytes: &[u8]) -> Result<Vec<WorkNode>, String>
+#+end_src
+
+Decode a binary Cap'n Proto =Snap= message back into its nodes.
+
+
+** encode_node_capnp
+
+#+begin_src rust
+pub fn encode_node_capnp(node: &WorkNode) -> Result<Vec<u8>, String>
+#+end_src
+
+Encode a single node as a binary Cap'n Proto =Node= message.
+
+
+** encode_nodes_capnp
+
+#+begin_src rust
+pub fn encode_nodes_capnp(nodes: &[&WorkNode]) -> Result<Vec<u8>, String>
+#+end_src
+
+Encode a slice of nodes as a binary Cap'n Proto =Snap= message.
+
+
+** SNAP_BIN
+
+#+begin_src rust
+pub const SNAP_BIN: &str = "work.bin"
+#+end_src
+
 ** DEFAULT_LEASE_SECS
 
 #+begin_src rust
@@ -835,12 +991,6 @@ How long a claim stands before anybody may take it back, in seconds. One value f
 
 A sitting does not renew while its holder still runs, so this is how long a gone holder may stay quiet before the next sitting hands the claim back. On an Intel Xeon (family 6, model 207, 8 cores), at e0f79d7, five runs of =ljos sitting ISSUE --verbose= (ljos 0.37.0, vissue 0.23.1, deedar 0.6.1, this claimdag, ~PACKSET_URL=off~, ~LJOS_TRACKER_GIT=off~) put the longest section at ~== doctor~, 242.9 ms median (242.2 to 243.1), and the whole sitting at 541 ms. One sitting on a graph of 4096 nodes took 162 ms to list that graph and reclaim, still under the doctor. Fifteen minutes is many of those sittings, so one that is still printing stays inside the lease. A crashed holder gives the node back the same day, and gives back the one claim its assignee is allowed. The measured step is under this, so the value stays 900.
 
-
-** SNAP_BIN
-
-#+begin_src rust
-pub const SNAP_BIN: &str = "work.bin"
-#+end_src
 
 ** lock_dir
 

@@ -5,8 +5,7 @@ sequence with its output.
 A claim is a lease
 ==================
 
-.. image:: _static/lease.svg
-   :width: 100.0%
+|image1|
 
 A holder that exits without ``release`` leaves the node claimed. One
 assignee has at most one live node, so that identity takes nothing else
@@ -108,3 +107,6 @@ what the work produced. The pack knows what was learned. claimdag knows
 which session node is held and by whom. The seat maps tracker ids onto
 nodes, and the mapping lives in the seat. Completing a node leaves the
 tracker ticket unchanged.
+
+.. |image1| image:: _static/lease.svg
+   :width: 100.0%

@@ -56,6 +56,9 @@ Commands:
   claim-next  Atomically claim the best available ready node with load-balanced selection
   complete    Mark a node terminal (done, failed, or cancelled). Pass the --gen returned by claim to be refused if the lease was reclaimed while the work was in flight. Omitting it finishes the node whatever happened to the claim, which is the only way to speak for a node nobody holds. --actor names who is finishing it. With none, the call still finishes the node. It records a warning on stderr and in warn.log. The warning is allow, warn, and no-actor, separated by tabs. An actor who is not the holder is recorded the same way, with not-assignee. The call still finishes the node. --force finishes it for nobody and appends a line to forced.log instead of that warning
   renew       Say the holder is still working, moving the lease without changing hands
+  heartbeat   Strict Kleppmann-fenced lease heartbeat (requires matching --actor and --gen)
+  schedule    CPM schedule analysis: ES/EF/LS/LF, total/free float, waves, Brent W/D, critical path, redundant edges
+  leases      Live lease diagnostics for all claimed/running nodes with TTL remaining and stale status
   release     Hand one claim back on purpose: ready again, assignee cleared, generation moved. The way off a claim before the work is terminal. A holder that stops without this stays busy until the lease runs out and cannot claim anything else meanwhile. --actor names the holder. With none, the call still hands the claim back. It records a warning on stderr and in warn.log. The warning is allow, warn, and no-actor, separated by tabs. An actor who is not the holder is recorded the same way, with not-assignee. The call still hands the claim back. --force hands the claim back whoever holds it and appends a line to forced.log instead of that warning
   reopen      Bring a finished node back to ready, generation moved, so the same work can be taken again
   reclaim     Hand back every claim quiet for longer than the lease, in seconds
@@ -83,18 +86,20 @@ Options:
       --archived  Include archived nodes
       --all       Every node, including archived terminals
       --json      Machine JSON (TUI and hosts). Default is text lines
+      --capnp     Binary Cap'n Proto Snap wire output on stdout
   -h, --help      Print help
 
 $ claimdag get --help
 Print one node by 32-hex id
 
-Usage: claimdag get <ID>
+Usage: claimdag get [OPTIONS] <ID>
 
 Arguments:
   <ID>  32-hex node id
 
 Options:
-  -h, --help  Print help
+      --capnp  Binary Cap'n Proto Node wire output on stdout
+  -h, --help   Print help
 
 $ claimdag upsert --help
 Create or update a node. Omit --id to mint
@@ -134,7 +139,9 @@ Options:
       --assignee <ASSIGNEE>  Requesting worker id (32 hex) for dispersed load balancing [default: 00000000000000000000000000000000]
       --slack <SLACK>        Critical depth slack for candidate dispersion [default: 1]
       --balanced             Order by balanced suitability and worker dispersion rather than static depth
+      --aging <AGING>        Anti-starvation HRRN aging horizon in seconds (overrides static depth ordering)
       --json                 Machine JSON (default is text lines)
+      --capnp                Binary Cap'n Proto Snap wire output on stdout
   -h, --help                 Print help
 
 $ claimdag claim-next --help
@@ -174,6 +181,38 @@ Arguments:
 
 Options:
       --actor <ACTOR>  Caller actor id (32 hex) [default: 00000000000000000000000000000000]
+  -h, --help           Print help
+
+$ claimdag heartbeat --help
+Strict Kleppmann-fenced lease heartbeat (requires matching --actor and --gen)
+
+Usage: claimdag heartbeat --actor <ACTOR> --gen <GEN> <ID>
+
+Arguments:
+  <ID>  32-hex node id
+
+Options:
+      --actor <ACTOR>  Current holder actor id (32 hex)
+      --gen <GEN>      Fencing generation returned by claim
+  -h, --help           Print help
+
+$ claimdag schedule --help
+CPM schedule analysis: ES/EF/LS/LF, total/free float, waves, Brent W/D, critical path, redundant edges
+
+Usage: claimdag schedule [OPTIONS]
+
+Options:
+      --json  Machine JSON output
+  -h, --help  Print help
+
+$ claimdag leases --help
+Live lease diagnostics for all claimed/running nodes with TTL remaining and stale status
+
+Usage: claimdag leases [OPTIONS]
+
+Options:
+      --lease <LEASE>  Lease window in seconds [default: 900]
+      --json           Machine JSON output
   -h, --help           Print help
 
 $ claimdag release --help
