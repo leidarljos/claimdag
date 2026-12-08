@@ -2,8 +2,7 @@ A claimdag graph is a set of nodes plus two kinds of edge. The
 :doc:`tutorial <getting-started>` builds the picture below. The
 :doc:`explanation <explanation>` is why the generation moves.
 
-.. image:: _static/concepts.svg
-   :width: 100.0%
+|image1|
 
 Node
 ====
@@ -95,3 +94,6 @@ The graph directory holds ``work.bin``, an unpacked Cap'n Proto message.
 Writers replace the file by rename. Readers map it. The
 :doc:`architecture <architecture>` page is the cap and the lock. The
 :doc:`directory how-to <howto-dir>` is which path that file is on.
+
+.. |image1| image:: _static/concepts.svg
+   :width: 100.0%

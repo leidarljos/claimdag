@@ -24,24 +24,27 @@ The verbs and flags below are what ``claimdag --help`` and each verb's
      claim       Compare-and-swap claim. Omit --gen to ignore generation
      ready       View ready nodes that can be taken now: unblocked and unfinished
      claim-next  Atomically claim the best available ready node with load-balanced selection
-     complete    Mark a node terminal (done, failed, or cancelled)
+     complete    Mark a node terminal (done, failed, or cancelled). Pass the --gen returned by claim to be refused if the lease was reclaimed while the work was in flight. Omitting it finishes the node whatever happened to the claim, which is the only way to speak for a node nobody holds. --actor names who is finishing it. With none, the call still finishes the node. It records a warning on stderr and in warn.log. The warning is allow, warn, and no-actor, separated by tabs. An actor who is not the holder is recorded the same way, with not-assignee. The call still finishes the node. --force finishes it for nobody and appends a line to forced.log instead of that warning
      renew       Say the holder is still working, moving the lease without changing hands
-     release     Hand one claim back on purpose: ready again, assignee cleared, generation moved
+     heartbeat   Strict Kleppmann-fenced lease heartbeat (requires matching --actor and --gen)
+     schedule    CPM schedule analysis: ES/EF/LS/LF, total/free float, waves, Brent W/D, critical path, redundant edges
+     leases      Live lease diagnostics for all claimed/running nodes with TTL remaining and stale status
+     release     Hand one claim back on purpose: ready again, assignee cleared, generation moved. The way off a claim before the work is terminal. A holder that stops without this stays busy until the lease runs out and cannot claim anything else meanwhile. --actor names the holder. With none, the call still hands the claim back. It records a warning on stderr and in warn.log. The warning is allow, warn, and no-actor, separated by tabs. An actor who is not the holder is recorded the same way, with not-assignee. The call still hands the claim back. --force hands the claim back whoever holds it and appends a line to forced.log instead of that warning
      reopen      Bring a finished node back to ready, generation moved, so the same work can be taken again
      reclaim     Hand back every claim quiet for longer than the lease, in seconds
-     link        Add a boolean hard dependency (parent before child)
-     unlink      Drop a boolean hard dependency. Missing edge is ok
+     link        Record an edge (parent before child). hard, needs, pin and history block; advisory is recorded and does not
+     unlink      Drop an edge. Missing edge is ok
      archive     Soft-hide a terminal node. Not a delete
      unarchive   Clear the archive flag. Status stays terminal
      where       Print every location the graph can be in, in the order they are tried: the directory, whether it is in use, holds work or has no graph, and the rule that names it
      help        Print this message or the help of the given subcommand(s)
 
    Options:
-         --dir <DIR>  Directory that holds work.bin (else CLAIMDAG_DIR, else the runtime dir, else the state dir)
+         --dir <DIR>  Directory with work.bin (else CLAIMDAG_DIR, else $XDG_RUNTIME_DIR/claimdag, $XDG_STATE_HOME/claimdag, ~/.local/state/claimdag, /tmp/claimdag-UID, then /tmp/claimdag)
      -h, --help       Print help
      -V, --version    Print version
 
-   Exit status is 0 when the verb ran, 1 when it was refused, and 2 when the arguments could not be read. A refusal names the node, who holds it and the unix second that holder was last written when those apply, and the command that resolves it.
+   Exit status is 0 when the verb ran, 1 when it was refused, 2 when the arguments could not be read, and 3 when a link would close a cycle. A refusal names the node, who holds it and the unix second that holder was last written when those apply, and the command that resolves it.
 
    $ claimdag list --help
    List nodes, newest first. Default is live work only
@@ -53,18 +56,20 @@ The verbs and flags below are what ``claimdag --help`` and each verb's
          --archived  Include archived nodes
          --all       Every node, including archived terminals
          --json      Machine JSON (TUI and hosts). Default is text lines
+         --capnp     Binary Cap'n Proto Snap wire output on stdout
      -h, --help      Print help
 
    $ claimdag get --help
    Print one node by 32-hex id
 
-   Usage: claimdag get <ID>
+   Usage: claimdag get [OPTIONS] <ID>
 
    Arguments:
      <ID>  32-hex node id
 
    Options:
-     -h, --help  Print help
+         --capnp  Binary Cap'n Proto Node wire output on stdout
+     -h, --help   Print help
 
    $ claimdag upsert --help
    Create or update a node. Omit --id to mint
@@ -104,7 +109,9 @@ The verbs and flags below are what ``claimdag --help`` and each verb's
          --assignee <ASSIGNEE>  Requesting worker id (32 hex) for dispersed load balancing [default: 00000000000000000000000000000000]
          --slack <SLACK>        Critical depth slack for candidate dispersion [default: 1]
          --balanced             Order by balanced suitability and worker dispersion rather than static depth
+         --aging <AGING>        Anti-starvation HRRN aging horizon in seconds (overrides static depth ordering)
          --json                 Machine JSON (default is text lines)
+         --capnp                Binary Cap'n Proto Snap wire output on stdout
      -h, --help                 Print help
 
    $ claimdag claim-next --help
@@ -119,54 +126,20 @@ The verbs and flags below are what ``claimdag --help`` and each verb's
      -h, --help                 Print help
 
    $ claimdag complete --help
-   Mark a node terminal (done, failed, or cancelled).
-
-   Pass the --gen returned by claim to be refused if the lease was reclaimed while the work was in flight. Omitting it finishes the node whatever happened to the claim, which is the only way to speak for a node nobody holds.
-
-   --actor names who is finishing it.
-
-   With none, the call still finishes the node.
-
-   It records a warning on stderr and in warn.log.
-
-   The warning is allow, warn, and no-actor, separated by tabs.
-
-   An actor who is not the holder is recorded the same way, with not-assignee.
-
-   The call still finishes the node.
-
-   --force finishes it for nobody.
-
-   It appends a line to forced.log instead of that warning.
+   Mark a node terminal (done, failed, or cancelled). Pass the --gen returned by claim to be refused if the lease was reclaimed while the work was in flight. Omitting it finishes the node whatever happened to the claim, which is the only way to speak for a node nobody holds. --actor names who is finishing it. With none, the call still finishes the node. It records a warning on stderr and in warn.log. The warning is allow, warn, and no-actor, separated by tabs. An actor who is not the holder is recorded the same way, with not-assignee. The call still finishes the node. --force finishes it for nobody and appends a line to forced.log instead of that warning
 
    Usage: claimdag complete [OPTIONS] <ID>
 
    Arguments:
-     <ID>
-             32-hex node id
+     <ID>  32-hex node id
 
    Options:
-         --status <STATUS>
-             Terminal status ('done', 'failed', 'cancelled')
-
-             [default: done]
-
-         --summary <SUMMARY>
-             Updated summary text. Omit or pass empty to keep the existing summary
-
-             [default: ""]
-
-         --actor <ACTOR>
-             Caller actor id (32 hex)
-
-         --force
-             Finish it with no actor, whoever holds it. Logged to forced.log
-
-         --gen <GEN>
-             Expected generation from claim. Omit to skip the check
-
-     -h, --help
-             Print help (see a summary with '-h')
+         --status <STATUS>    Terminal status ('done', 'failed', 'cancelled') [default: done]
+         --summary <SUMMARY>  Updated summary text. Omit or pass empty to keep the existing summary [default: ""]
+         --actor <ACTOR>      Caller actor id (32 hex)
+         --force              Finish it with no actor, whoever holds it. Logged to forced.log
+         --gen <GEN>          Expected generation from claim. Omit to skip the check
+     -h, --help               Print help
 
    $ claimdag renew --help
    Say the holder is still working, moving the lease without changing hands
@@ -180,42 +153,50 @@ The verbs and flags below are what ``claimdag --help`` and each verb's
          --actor <ACTOR>  Caller actor id (32 hex) [default: 00000000000000000000000000000000]
      -h, --help           Print help
 
+   $ claimdag heartbeat --help
+   Strict Kleppmann-fenced lease heartbeat (requires matching --actor and --gen)
+
+   Usage: claimdag heartbeat --actor <ACTOR> --gen <GEN> <ID>
+
+   Arguments:
+     <ID>  32-hex node id
+
+   Options:
+         --actor <ACTOR>  Current holder actor id (32 hex)
+         --gen <GEN>      Fencing generation returned by claim
+     -h, --help           Print help
+
+   $ claimdag schedule --help
+   CPM schedule analysis: ES/EF/LS/LF, total/free float, waves, Brent W/D, critical path, redundant edges
+
+   Usage: claimdag schedule [OPTIONS]
+
+   Options:
+         --json  Machine JSON output
+     -h, --help  Print help
+
+   $ claimdag leases --help
+   Live lease diagnostics for all claimed/running nodes with TTL remaining and stale status
+
+   Usage: claimdag leases [OPTIONS]
+
+   Options:
+         --lease <LEASE>  Lease window in seconds [default: 900]
+         --json           Machine JSON output
+     -h, --help           Print help
+
    $ claimdag release --help
-   Hand one claim back on purpose: ready again, assignee cleared, generation moved.
-
-   The way off a claim before the work is terminal. A holder that stops without this stays busy until the lease runs out, and cannot claim anything else meanwhile.
-
-   --actor names the holder.
-
-   With none, the call still hands the claim back.
-
-   It records a warning on stderr and in warn.log.
-
-   The warning is allow, warn, and no-actor, separated by tabs.
-
-   An actor who is not the holder is recorded the same way, with not-assignee.
-
-   The call still hands the claim back.
-
-   --force hands the claim back whoever holds it.
-
-   It appends a line to forced.log instead of that warning.
+   Hand one claim back on purpose: ready again, assignee cleared, generation moved. The way off a claim before the work is terminal. A holder that stops without this stays busy until the lease runs out and cannot claim anything else meanwhile. --actor names the holder. With none, the call still hands the claim back. It records a warning on stderr and in warn.log. The warning is allow, warn, and no-actor, separated by tabs. An actor who is not the holder is recorded the same way, with not-assignee. The call still hands the claim back. --force hands the claim back whoever holds it and appends a line to forced.log instead of that warning
 
    Usage: claimdag release [OPTIONS] <ID>
 
    Arguments:
-     <ID>
-             32-hex node id
+     <ID>  32-hex node id
 
    Options:
-         --actor <ACTOR>
-             Caller actor id (32 hex)
-
-         --force
-             Hand it back with no actor, whoever holds it. Logged to forced.log
-
-     -h, --help
-             Print help (see a summary with '-h')
+         --actor <ACTOR>  Caller actor id (32 hex)
+         --force          Hand it back with no actor, whoever holds it. Logged to forced.log
+     -h, --help           Print help
 
    $ claimdag reopen --help
    Bring a finished node back to ready, generation moved, so the same work can be taken again
@@ -246,20 +227,21 @@ The verbs and flags below are what ``claimdag --help`` and each verb's
              Print help (see a summary with '-h')
 
    $ claimdag link --help
-   Add a boolean hard dependency (parent before child)
+   Record an edge (parent before child). hard, needs, pin and history block; advisory is recorded and does not
 
    Usage: claimdag link [OPTIONS] <PARENT> <CHILD>
 
    Arguments:
-     <PARENT>  32-hex id of the dependency that must finish first
+     <PARENT>  32-hex id of the dependency. A blocking kind waits until it is done
      <CHILD>   32-hex id of the dependent node
 
    Options:
+         --kind <KIND>    hard, needs, pin, history, or advisory [default: hard]
          --actor <ACTOR>  Caller actor id (32 hex) [default: 00000000000000000000000000000000]
      -h, --help           Print help
 
    $ claimdag unlink --help
-   Drop a boolean hard dependency. Missing edge is ok
+   Drop an edge. Missing edge is ok
 
    Usage: claimdag unlink [OPTIONS] <PARENT> <CHILD>
 
@@ -320,8 +302,7 @@ The rule for that is ``not-owner``.
 ``claim`` prints the new generation. Omit ``--gen`` on ``claim`` or ``complete``
 to ignore generation; ``--gen 0`` is refused as a mismatch because initial
 generation is 1. ``renew`` moves the lease and keeps that
-generation. ``get`` prints the node and its dependencies. ``complete --status
-done`` is refused while a dependency is unfinished. ``reopen`` brings a
+generation. ``get`` prints the node and its dependencies. ``complete --status done`` is refused while a dependency is unfinished. ``reopen`` brings a
 terminal node back to ready and moves the generation; no record of the
 earlier completion is kept on disk.
 

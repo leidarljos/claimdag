@@ -109,8 +109,8 @@ impl WorkGraph {
         let mut indeg: Vec<usize> = vec![0; n];
         for (child_idx, node) in active.iter().enumerate() {
             let mut seen_p: BTreeSet<usize> = BTreeSet::new();
-            for dep in &node.deps {
-                if let Some(&p_idx) = idx_of.get(dep) {
+            for dep in node.blocking() {
+                if let Some(&p_idx) = idx_of.get(&dep) {
                     if p_idx != child_idx && seen_p.insert(p_idx) {
                         succs[p_idx].push(child_idx);
                         preds[child_idx].push(p_idx);

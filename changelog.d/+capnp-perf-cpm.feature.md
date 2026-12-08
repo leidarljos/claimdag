@@ -1,0 +1,1 @@
+Harden atomic snapshot writes and lock retries, adopt CSR adjacency and batched ready scheduling, and add CPM scheduling, transitive reduction, HRRN anti-starvation, fenced lease diagnostics, and Cap'n Proto CLI output.
