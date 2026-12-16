@@ -1,6 +1,5 @@
 //! claimdag command line over a directory that holds work.bin.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 use claimdag::{
@@ -401,24 +400,14 @@ fn print_list_line(n: &WorkNode) {
     );
 }
 
-/// Unfinished chain below `id`. A node the depth map skipped has no
-/// unfinished successor, the same depth as a leaf.
-fn chain_below(depth: &HashMap<WorkId, u32>, id: WorkId) -> u32 {
-    depth.get(&id).copied().unwrap_or(0)
-}
-
 /// Ready rows. Each carries the unfinished chain below it, as
 /// `waiting_below` in JSON and `below=N` on a text line, so the order is
 /// visible. `list` keeps its own printer and does not grow this field.
-fn print_ready(
-    nodes: &[&WorkNode],
-    depth: &HashMap<WorkId, u32>,
-    json: bool,
-) -> Result<(), String> {
+fn print_ready(nodes: &[(&WorkNode, u32)], json: bool) -> Result<(), String> {
     if json {
         let rows: Vec<serde_json::Value> = nodes
             .iter()
-            .map(|n| {
+            .map(|(n, below)| {
                 serde_json::json!({
                     "id": n.id.to_hex(),
                     "kind": n.kind.as_str(),
@@ -433,7 +422,7 @@ fn print_ready(
                     "finished_unix": n.finished_unix,
                     "summary": n.summary,
                     "archived": n.archived,
-                    "waiting_below": chain_below(depth, n.id),
+                    "waiting_below": below,
                 })
             })
             .collect();
@@ -443,7 +432,7 @@ fn print_ready(
         );
         return Ok(());
     }
-    for n in nodes {
+    for (n, below) in nodes {
         let flag = if n.archived { "  archived" } else { "" };
         let who = if n.assignee.is_zero() {
             String::new()
@@ -463,7 +452,7 @@ fn print_ready(
             who,
             role,
             n.cas_gen,
-            chain_below(depth, n.id),
+            below,
             flag,
             n.summary
         );
@@ -731,24 +720,28 @@ fn run() -> Result<(), String> {
         } => {
             let role = parse_role(&role)?;
             let assignee = parse_id(&assignee, &g)?;
-            let nodes = if let Some(aging_secs) = aging {
-                g.ready_view_hrrn(aging_secs)
-            } else if balanced || role != WorkRole::Unset || !assignee.is_zero() {
-                g.ready_view_balanced(role, assignee, slack)
-            } else {
-                g.ready_view()
-            };
             if capnp {
+                let nodes = if let Some(aging_secs) = aging {
+                    g.ready_view_hrrn(aging_secs)
+                } else if balanced || role != WorkRole::Unset || !assignee.is_zero() {
+                    g.ready_view_balanced(role, assignee, slack)
+                } else {
+                    g.ready_view()
+                };
                 use std::io::Write;
                 let bytes = claimdag::encode_nodes_capnp(&nodes)?;
                 let mut stdout = std::io::stdout().lock();
                 stdout.write_all(&bytes).map_err(|e| e.to_string())?;
                 stdout.flush().map_err(|e| e.to_string())?;
             } else {
-                // One walk for every row. The view sorts by its own pass over
-                // the same depth; this one is what the seat reads.
-                let depth = g.critical_depth();
-                print_ready(&nodes, &depth, json)?;
+                let nodes = if let Some(aging_secs) = aging {
+                    g.ready_view_hrrn_with_depths(aging_secs)
+                } else if balanced || role != WorkRole::Unset || !assignee.is_zero() {
+                    g.ready_view_balanced_with_depths(role, assignee, slack)
+                } else {
+                    g.ready_view_with_depths()
+                };
+                print_ready(&nodes, json)?;
             }
         }
         Cmd::ClaimNext {

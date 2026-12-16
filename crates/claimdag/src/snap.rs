@@ -15,7 +15,17 @@ use crate::id::WorkId;
 
 pub const SNAP_BIN: &str = "work.bin";
 
+const MAX_TRAVERSAL_WORDS: usize = 64 * 1024 * 1024;
+const MAX_NESTING_LIMIT: i32 = 64;
+
 static SNAP_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn reader_options() -> ReaderOptions {
+    let mut opts = ReaderOptions::new();
+    opts.traversal_limit_in_words(Some(MAX_TRAVERSAL_WORDS))
+        .nesting_limit(MAX_NESTING_LIMIT);
+    opts
+}
 
 fn build_snap_message(
     next_seq: u64,
@@ -67,7 +77,7 @@ pub fn encode_nodes_capnp(nodes: &[&WorkNode]) -> Result<Vec<u8>, String> {
 
 /// Decode a binary Cap'n Proto `Snap` message back into its nodes.
 pub fn decode_nodes_capnp(bytes: &[u8]) -> Result<Vec<WorkNode>, String> {
-    let reader = serialize::read_message(&mut Cursor::new(bytes), ReaderOptions::new())
+    let reader = serialize::read_message(&mut Cursor::new(bytes), reader_options())
         .map_err(|e| e.to_string())?;
     let snap = reader
         .get_root::<claimdag_capnp::snap::Reader>()
@@ -94,7 +104,7 @@ pub fn encode_node_capnp(node: &WorkNode) -> Result<Vec<u8>, String> {
 
 /// Decode a single binary Cap'n Proto `Node` message.
 pub fn decode_node_capnp(bytes: &[u8]) -> Result<WorkNode, String> {
-    let reader = serialize::read_message(&mut Cursor::new(bytes), ReaderOptions::new())
+    let reader = serialize::read_message(&mut Cursor::new(bytes), reader_options())
         .map_err(|e| e.to_string())?;
     let root = reader
         .get_root::<claimdag_capnp::node::Reader>()
@@ -145,7 +155,7 @@ pub fn read_bin(dir: &Path) -> Result<(u64, u64, Vec<WorkNode>), String> {
     }
     let map = unsafe { Mmap::map(&file).map_err(|e| e.to_string())? };
     let mut slice: &[u8] = &map;
-    let reader = serialize::read_message_from_flat_slice(&mut slice, ReaderOptions::new())
+    let reader = serialize::read_message_from_flat_slice(&mut slice, reader_options())
         .map_err(|e| e.to_string())?;
     let snap = reader
         .get_root::<claimdag_capnp::snap::Reader>()
