@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+title: claimdag
+message: If you use this software, please cite it using the metadata from this file.
+type: software
+authors:
+  - family-names: Goswami
+    given-names: Rohit
+    email: rgoswami@ieee.org
+    orcid: "https://orcid.org/0000-0002-2393-8056"
+    alias: HaoZeke
+license:
+  - MIT
+  - Apache-2.0
+repository-code: "https://github.com/leidarljos/claimdag"
+version: 0.10.0
+keywords:
+  - claim-graph
+  - directed-acyclic-graph
+  - leases
+  - capn-proto
+  - mcp
+abstract: >-
+  Compare-and-swap claim and complete on a directed acyclic graph.
+  One host process is the sole mutator. The snapshot is unpacked
+  Cap'n Proto in work.bin, which hosts memory-map. claim is
+  compare-and-swap on a generation. The command line, the MCP stdio
+  server, and the pane call the same graph.

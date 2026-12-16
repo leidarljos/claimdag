@@ -1,5 +1,6 @@
 # Advisories with no fix to take.
 [advisories]
+yanked = "deny"
 ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono, through rmcp 3.9.0 and its schemars 1.2.2 feature; every version is affected and no fixed release exists; review on 2027-02-18" },
 ]
@@ -16,3 +17,12 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
