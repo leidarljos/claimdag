@@ -10,6 +10,15 @@ The [[file:reference.org][reference]] is the current command line. The
 
 Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 
+* 0.10.1 (2026-12-16)
+
+### Fixes
+
+- Compute =critical_depth_indexed= once per ready call and add precomputed-depth helpers on =WorkGraph=.
+- Maintain incremental reverse-dependency and active-claim indexes on =WorkGraph= to eliminate O(N) scans in =promote_dependents=, =claim=, and =claim_next=.
+- Add a resident mtime/inode-validated graph cache and =spawn_blocking= offload in =claimdag-mcp=.
+- Enforce explicit Cap'n Proto =ReaderOptions= traversal and nesting limits in =snap.rs=, fsync =pruned.log= and parent directories on write/rename, and use exponential jittered backoff in =lock.rs=.
+
 * 0.10.0 (2026-12-08)
 
 ### Features
