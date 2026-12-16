@@ -5,6 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long a writer waits for the lock before it names the holder and
@@ -17,13 +18,27 @@ use std::time::{Duration, Instant};
 const WAIT: Duration = Duration::from_secs(1);
 
 /// Initial and ceiling backoff sleeps for contended `flock` retries
-/// (Mellor-Crummey & Scott, TOCS 1991, doi:10.1145/103727.103729): short
-/// critical sections acquire quickly without burning a full millisecond, while
-/// sustained contention backs off to at most 1 ms with per-PID jitter.
-const RETRY_MIN_US: u64 = 50;
-const RETRY_MAX_US: u64 = 1_000;
+/// (Mellor-Crummey & Scott, TOCS 1991, doi:10.1145/103727.103729): exponential
+/// backoff (`1ms -> 2ms -> 4ms -> 8ms -> 15ms` capped) with per-attempt jitter
+/// so contending waiters do not wake in lockstep.
+const RETRY_MIN_US: u64 = 1_000;
+const RETRY_MAX_US: u64 = 15_000;
 #[cfg(test)]
 const RETRY: Duration = Duration::from_millis(1);
+
+static BACKOFF_SEED: AtomicU64 = AtomicU64::new(1);
+
+fn next_backoff(backoff_us: u64, rng: &mut u64) -> (u64, u64) {
+    *rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *rng;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    let sample = z ^ (z >> 31);
+    let jitter_span = (backoff_us / 4).max(1);
+    let sleep_us = backoff_us.saturating_sub(sample % jitter_span).max(1);
+    let next_us = backoff_us.saturating_mul(2).min(RETRY_MAX_US);
+    (sleep_us, next_us)
+}
 
 /// The lock, released on drop. While it is held the file holds this
 /// process's pid, so a writer left waiting can name it.
@@ -65,7 +80,10 @@ pub fn lock_dir(dir: &Path) -> Result<Lock, String> {
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let started = Instant::now();
     let mut backoff_us = RETRY_MIN_US;
-    let pid_jitter = u64::from(std::process::id() % 32);
+    let mut rng = BACKOFF_SEED
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ u64::from(std::process::id()).wrapping_mul(0x517c_c1b7_2722_0a95);
     // SAFETY: flock on a descriptor this function owns, then the Lock does.
     while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let err = std::io::Error::last_os_error();
@@ -79,10 +97,10 @@ pub fn lock_dir(dir: &Path) -> Result<Lock, String> {
         if elapsed >= WAIT {
             return Err(held(&path));
         }
-        let sleep = Duration::from_micros((backoff_us + pid_jitter).min(RETRY_MAX_US))
-            .min(WAIT.saturating_sub(elapsed));
+        let (sleep_us, next_us) = next_backoff(backoff_us, &mut rng);
+        let sleep = Duration::from_micros(sleep_us).min(WAIT.saturating_sub(elapsed));
         std::thread::sleep(sleep);
-        backoff_us = (backoff_us.saturating_mul(2)).min(RETRY_MAX_US);
+        backoff_us = next_us;
     }
     // The pid only names the holder to a waiter: the lock is held whether or
     // not it was written.
@@ -257,6 +275,31 @@ mod tests {
             "{elapsed:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backoff_doubles_and_caps_with_jitter() {
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        let expected_next = [2_000, 4_000, 8_000, 15_000, 15_000, 15_000, 15_000];
+        let mut cur = RETRY_MIN_US;
+        let mut capped_sleeps = Vec::new();
+        for want_next in expected_next {
+            let (sleep_us, next_us) = next_backoff(cur, &mut rng);
+            assert!(
+                (cur - cur / 4..=cur).contains(&sleep_us),
+                "{sleep_us} vs {cur}"
+            );
+            assert_eq!(next_us, want_next);
+            if cur == RETRY_MAX_US {
+                capped_sleeps.push(sleep_us);
+            }
+            cur = next_us;
+        }
+        assert!(capped_sleeps.len() >= 3);
+        assert!(
+            capped_sleeps.windows(2).any(|w| w[0] != w[1]),
+            "jitter must vary at cap: {capped_sleeps:?}"
+        );
     }
 
     /// Set on this test binary run again as the holder: take the lock on

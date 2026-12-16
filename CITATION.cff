@@ -12,7 +12,7 @@ license:
   - MIT
   - Apache-2.0
 repository-code: "https://github.com/leidarljos/claimdag"
-version: 0.10.0
+version: 0.10.1
 keywords:
   - claim-graph
   - directed-acyclic-graph
