@@ -335,6 +335,16 @@ pub fn critical_depth(&self) -> HashMap<WorkId, u32>
 The longest chain of unfinished work below each node, unit cost: the list-scheduling priority (Hu, doi:10.1287/opre.9.6.841; Graham, doi:10.1137/0117039). Finished and archived nodes count for nothing.
 
 
+*** WorkGraph::critical_depth_of
+
+#+begin_src rust
+#[must_use]
+pub fn critical_depth_of(&self, id: WorkId) -> u32
+#+end_src
+
+Critical depth (longest chain of unfinished, unarchived work waiting below =id=), matching =self.critical_depth().get(&id).copied().unwrap_or(0)= without traversing unrelated components of the graph.
+
+
 *** WorkGraph::ready_view
 
 #+begin_src rust
@@ -343,6 +353,16 @@ pub fn ready_view(&self) -> Vec<&WorkNode>
 #+end_src
 
 The nodes a seat may take right now: unblocked and unfinished, the predicate =claim= enforces. Deepest chain first, then most recently touched, then id.
+
+
+*** WorkGraph::ready_view_with_depths
+
+#+begin_src rust
+#[must_use]
+pub fn ready_view_with_depths(&self) -> Vec<(&WorkNode, u32)>
+#+end_src
+
+Like =WorkGraph::ready_view=, returning each ready node paired with its critical depth from the same single pass.
 
 
 *** WorkGraph::ready_view_hrrn
@@ -355,6 +375,16 @@ pub fn ready_view_hrrn(&self, aging_secs: u64) -> Vec<&WorkNode>
 Anti-starvation ready queue using Highest Response Ratio Next (HRRN): priority ~score = (1.0 + wait_secs / aging_secs) * (1.0 + critical_depth)~.
 
 Preserves critical-path urgency when work is fresh while guaranteeing that long-waiting shallow nodes eventually overtake newly arriving deep chains and never starve.
+
+
+*** WorkGraph::ready_view_hrrn_with_depths
+
+#+begin_src rust
+#[must_use]
+pub fn ready_view_hrrn_with_depths(&self, aging_secs: u64) -> Vec<(&WorkNode, u32)>
+#+end_src
+
+Like =WorkGraph::ready_view_hrrn=, returning each ready node paired with its critical depth from the same single pass.
 
 
 *** WorkGraph::ready_view_balanced
@@ -376,6 +406,21 @@ Ready nodes ordered by balanced suitability for =(role, assignee)=:
 - 3. Worker dispersion / Power-of-Two choices: pseudo-random hash ranking seeded by worker identity so concurrent workers naturally inspect distinct candidates without central lock contention.
 - 4. Starvation prevention: older ready nodes (updated_unix) are prioritized.
 - 5. Deterministic tie-break by node id.
+
+*** WorkGraph::ready_view_balanced_with_depths
+
+#+begin_src rust
+#[must_use]
+pub fn ready_view_balanced_with_depths(
+        &self,
+        role: WorkRole,
+        assignee: WorkId,
+        slack: usize,
+    ) -> Vec<(&WorkNode, u32)>
+#+end_src
+
+Like =WorkGraph::ready_view_balanced=, returning each ready node paired with its critical depth from the same single pass.
+
 
 *** WorkGraph::select_balanced_ready
 
