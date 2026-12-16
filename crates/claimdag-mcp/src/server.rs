@@ -1,7 +1,8 @@
 //! The claim graph over MCP, on the snapshot the pane and the CLI use.
 //! `claim` returns a generation; `complete` requires it; `renew` leaves it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use claimdag::{
     Absent, EdgeKind, WorkFields, WorkGraph, WorkId, WorkKind, WorkNode, WorkRole, WorkStatus,
@@ -15,12 +16,80 @@ use serde::Serialize;
 
 use crate::args::*;
 
+const PRUNED_LOG: &str = "pruned.log";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    dev: u64,
+    ino: u64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        let (mtime_secs, mtime_nanos) = match meta.modified() {
+            Ok(time) => match time.duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => (
+                    i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+                    d.subsec_nanos(),
+                ),
+                Err(err) => {
+                    let d = err.duration();
+                    (
+                        -i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+                        d.subsec_nanos(),
+                    )
+                }
+            },
+            Err(_) => (0, 0),
+        };
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let (dev, ino) = (0, 0);
+        Self {
+            len: meta.len(),
+            mtime_secs,
+            mtime_nanos,
+            dev,
+            ino,
+        }
+    }
+}
+
+fn stat_graph_files(dir: &Path) -> Option<(FileStamp, Option<FileStamp>)> {
+    let snap_meta = std::fs::metadata(dir.join(claimdag::SNAP_BIN)).ok()?;
+    if !snap_meta.is_file() {
+        return None;
+    }
+    let snap = FileStamp::from_metadata(&snap_meta);
+    let pruned = std::fs::metadata(dir.join(PRUNED_LOG))
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map(|meta| FileStamp::from_metadata(&meta));
+    Some((snap, pruned))
+}
+
+struct CachedGraph {
+    dir: PathBuf,
+    snap: FileStamp,
+    pruned: Option<FileStamp>,
+    graph: Arc<WorkGraph>,
+}
+
 #[derive(Clone)]
 pub struct ClaimdagServer {
     /// Set when `CLAIMDAG_DIR` named the directory, or a test opened one.
     /// A named directory stays fixed. `None` means the defaults, which
     /// `dir` resolves again on each call.
     dir: Option<PathBuf>,
+    /// Resident snapshot validated by `(dir, work.bin stamp, pruned.log stamp)`.
+    cache: Arc<RwLock<Option<CachedGraph>>>,
 }
 
 /// One node, as an agent reads it.
@@ -101,7 +170,7 @@ fn shown(graph: &WorkGraph, id: WorkId) -> Result<NodeRow, Fail> {
             id.to_hex()
         ))
     })?;
-    let below = graph.critical_depth().get(&node.id).copied().unwrap_or(0);
+    let below = graph.critical_depth_of(node.id);
     Ok(row(node, now_unix(), below))
 }
 
@@ -183,6 +252,16 @@ fn invalid(why: String) -> Fail {
     Fail::Params(McpError::invalid_params(why, None))
 }
 
+async fn run_blocking<T, F>(f: F) -> Result<T, Fail>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, Fail> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|err| bad(format!("internal task error: {err}")))?
+}
+
 #[tool_router]
 impl ClaimdagServer {
     /// Open on the graph this seat keeps.
@@ -201,6 +280,7 @@ impl ClaimdagServer {
         let resolved = claimdag::resolve_dir(explicit);
         Self {
             dir: named.then_some(resolved),
+            cache: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -215,7 +295,10 @@ impl ClaimdagServer {
     #[cfg(test)]
     #[must_use]
     pub fn at(dir: PathBuf) -> Self {
-        Self { dir: Some(dir) }
+        Self {
+            dir: Some(dir),
+            cache: Arc::new(RwLock::new(None)),
+        }
     }
 
     /// The directory this call reads and writes.
@@ -240,13 +323,72 @@ impl ClaimdagServer {
         claimdag::locate(None).dir().to_path_buf()
     }
 
+    fn update_cache(
+        &self,
+        dir: PathBuf,
+        snap: FileStamp,
+        pruned: Option<FileStamp>,
+        graph: Arc<WorkGraph>,
+    ) {
+        let mut guard = self
+            .cache
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *guard = Some(CachedGraph {
+            dir,
+            snap,
+            pruned,
+            graph,
+        });
+    }
+
+    fn invalidate_cache(&self, dir: &Path) {
+        let mut guard = self
+            .cache
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if guard.as_ref().is_some_and(|entry| entry.dir == dir) {
+            *guard = None;
+        }
+    }
+
     /// A graph to read, or the reason there is none.
     ///
     /// Reading verbs refuse an absent graph rather than answering "nothing
     /// claimable", because those are opposite answers: one is a quiet seat and
     /// the other is a caller pointed at the wrong place.
-    fn reading(&self) -> Result<WorkGraph, Fail> {
-        WorkGraph::open_dir(&self.dir()).map_err(|absent: Absent| bad(absent.to_string()))
+    ///
+    /// Reuses a resident `Arc<WorkGraph>` when `work.bin` (and `pruned.log`)
+    /// metadata `(len, mtime, dev, ino)` and directory path are unchanged.
+    fn reading(&self) -> Result<Arc<WorkGraph>, Fail> {
+        let dir = self.dir();
+        let Some((snap, pruned)) = stat_graph_files(&dir) else {
+            self.invalidate_cache(&dir);
+            return WorkGraph::open_dir(&dir)
+                .map(Arc::new)
+                .map_err(|absent: Absent| bad(absent.to_string()));
+        };
+        {
+            let guard = self
+                .cache
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(entry) = guard
+                .as_ref()
+                .filter(|entry| entry.dir == dir && entry.snap == snap && entry.pruned == pruned)
+            {
+                return Ok(Arc::clone(&entry.graph));
+            }
+        }
+        let graph = match WorkGraph::open_dir(&dir) {
+            Ok(graph) => Arc::new(graph),
+            Err(absent) => {
+                self.invalidate_cache(&dir);
+                return Err(bad(absent.to_string()));
+            }
+        };
+        self.update_cache(dir, snap, pruned, Arc::clone(&graph));
+        Ok(graph)
     }
 
     /// The directory, the lock on it, and the graph a writing verb starts
@@ -282,17 +424,28 @@ impl ClaimdagServer {
         }
     }
 
-    /// Save, and return the warnings the call recorded.
+    /// Save, refresh the resident cache, and return the saved graph plus the
+    /// warnings the call recorded.
     ///
     /// Each line is also written to stderr and `warn.log`. The caller puts
     /// the same lines in the tool result.
-    fn stored(&self, dir: &std::path::Path, graph: &WorkGraph) -> Result<Vec<String>, Fail> {
-        graph.save_dir(dir).map_err(bad)?;
+    fn stored(&self, dir: &Path, graph: WorkGraph) -> Result<(Arc<WorkGraph>, Vec<String>), Fail> {
+        if let Err(err) = graph.save_dir(dir) {
+            self.invalidate_cache(dir);
+            return Err(bad(err));
+        }
         let warnings = graph.warnings().to_vec();
         for line in &warnings {
             claimdag::emit_warn(dir, line);
         }
-        Ok(warnings)
+        let graph = Arc::new(graph);
+        match stat_graph_files(dir) {
+            Some((snap, pruned)) => {
+                self.update_cache(dir.to_path_buf(), snap, pruned, Arc::clone(&graph));
+            }
+            None => self.invalidate_cache(dir),
+        }
+        Ok((graph, warnings))
     }
 
     #[tool(
@@ -304,16 +457,19 @@ impl ClaimdagServer {
         )
     )]
     async fn claimdag_ready(&self) -> Result<Json<Vec<NodeRow>>, Fail> {
-        let graph = self.reading()?;
-        let now = now_unix();
-        let depth = graph.critical_depth();
-        Ok(Json::plain(
-            graph
-                .ready_view()
-                .into_iter()
-                .map(|n| row(n, now, depth.get(&n.id).copied().unwrap_or(0)))
-                .collect(),
-        ))
+        let this = self.clone();
+        run_blocking(move || {
+            let graph = this.reading()?;
+            let now = now_unix();
+            Ok(Json::plain(
+                graph
+                    .ready_view_with_depths()
+                    .into_iter()
+                    .map(|(n, depth)| row(n, now, depth))
+                    .collect(),
+            ))
+        })
+        .await
     }
 
     #[tool(
@@ -328,9 +484,6 @@ impl ClaimdagServer {
         &self,
         Parameters(args): Parameters<ReadyArgs>,
     ) -> Result<Json<Vec<NodeRow>>, Fail> {
-        let graph = self.reading()?;
-        let now = now_unix();
-        let depth = graph.critical_depth();
         let role = WorkRole::from(args.role.unwrap_or(crate::args::Role::Unset));
         // Omitted is nobody. A string that is not an id is a bad id.
         let assignee = match args.assignee.as_deref() {
@@ -338,17 +491,24 @@ impl ClaimdagServer {
             None => WorkId::ZERO,
         };
         let slack = args.slack.unwrap_or(1);
-        let nodes = if args.balanced.unwrap_or(true) {
-            graph.ready_view_balanced(role, assignee, slack)
-        } else {
-            graph.ready_view()
-        };
-        Ok(Json::plain(
-            nodes
-                .into_iter()
-                .map(|n| row(n, now, depth.get(&n.id).copied().unwrap_or(0)))
-                .collect(),
-        ))
+        let balanced = args.balanced.unwrap_or(true);
+        let this = self.clone();
+        run_blocking(move || {
+            let graph = this.reading()?;
+            let now = now_unix();
+            let nodes = if balanced {
+                graph.ready_view_balanced_with_depths(role, assignee, slack)
+            } else {
+                graph.ready_view_with_depths()
+            };
+            Ok(Json::plain(
+                nodes
+                    .into_iter()
+                    .map(|(n, depth)| row(n, now, depth))
+                    .collect(),
+            ))
+        })
+        .await
     }
 
     #[tool(
@@ -363,17 +523,21 @@ impl ClaimdagServer {
         &self,
         Parameters(args): Parameters<ListArgs>,
     ) -> Result<Json<Vec<NodeRow>>, Fail> {
-        let graph = self.reading()?;
-        let now = now_unix();
         let all = args.all.unwrap_or(false);
-        let depth = graph.critical_depth();
-        Ok(Json::plain(
-            graph
-                .list_view(all, all)
-                .into_iter()
-                .map(|n| row(n, now, depth.get(&n.id).copied().unwrap_or(0)))
-                .collect(),
-        ))
+        let this = self.clone();
+        run_blocking(move || {
+            let graph = this.reading()?;
+            let now = now_unix();
+            let depth = graph.critical_depth();
+            Ok(Json::plain(
+                graph
+                    .list_view(all, all)
+                    .into_iter()
+                    .map(|n| row(n, now, depth.get(&n.id).copied().unwrap_or(0)))
+                    .collect(),
+            ))
+        })
+        .await
     }
 
     #[tool(
@@ -392,16 +556,21 @@ impl ClaimdagServer {
     ) -> Result<Json<ClaimRow>, Fail> {
         let id = parse(&args.id)?;
         let assignee = parse(&args.assignee)?;
-        let (dir, _lock, mut graph) = self.writing()?;
-        let generation = graph.claim(id, assignee, args.generation).map_err(bad)?;
-        let warnings = self.stored(&dir, &graph)?;
-        Ok(Json::noted(
-            ClaimRow {
-                id: id.to_hex(),
-                generation,
-            },
-            warnings,
-        ))
+        let expected_gen = args.generation;
+        let this = self.clone();
+        run_blocking(move || {
+            let (dir, _lock, mut graph) = this.writing()?;
+            let generation = graph.claim(id, assignee, expected_gen).map_err(bad)?;
+            let (_graph, warnings) = this.stored(&dir, graph)?;
+            Ok(Json::noted(
+                ClaimRow {
+                    id: id.to_hex(),
+                    generation,
+                },
+                warnings,
+            ))
+        })
+        .await
     }
 
     #[tool(
@@ -421,16 +590,20 @@ impl ClaimdagServer {
         let assignee = parse(&args.assignee)?;
         let role = WorkRole::from(args.role.unwrap_or(crate::args::Role::Unset));
         let slack = args.slack.unwrap_or(1);
-        let (dir, _lock, mut graph) = self.writing()?;
-        let (id, generation) = graph.claim_next(assignee, role, slack).map_err(bad)?;
-        let warnings = self.stored(&dir, &graph)?;
-        Ok(Json::noted(
-            ClaimRow {
-                id: id.to_hex(),
-                generation,
-            },
-            warnings,
-        ))
+        let this = self.clone();
+        run_blocking(move || {
+            let (dir, _lock, mut graph) = this.writing()?;
+            let (id, generation) = graph.claim_next(assignee, role, slack).map_err(bad)?;
+            let (_graph, warnings) = this.stored(&dir, graph)?;
+            Ok(Json::noted(
+                ClaimRow {
+                    id: id.to_hex(),
+                    generation,
+                },
+                warnings,
+            ))
+        })
+        .await
     }
 
     #[tool(
@@ -449,16 +622,20 @@ impl ClaimdagServer {
     ) -> Result<Json<ClaimRow>, Fail> {
         let id = parse(&args.id)?;
         let actor = parse(&args.actor)?;
-        let (dir, _lock, mut graph) = self.writing()?;
-        let generation = graph.renew(id, actor).map_err(bad)?;
-        let warnings = self.stored(&dir, &graph)?;
-        Ok(Json::noted(
-            ClaimRow {
-                id: id.to_hex(),
-                generation,
-            },
-            warnings,
-        ))
+        let this = self.clone();
+        run_blocking(move || {
+            let (dir, _lock, mut graph) = this.writing()?;
+            let generation = graph.renew(id, actor).map_err(bad)?;
+            let (_graph, warnings) = this.stored(&dir, graph)?;
+            Ok(Json::noted(
+                ClaimRow {
+                    id: id.to_hex(),
+                    generation,
+                },
+                warnings,
+            ))
+        })
+        .await
     }
 
     #[tool(
@@ -477,16 +654,20 @@ impl ClaimdagServer {
     ) -> Result<Json<ClaimRow>, Fail> {
         let id = parse(&args.id)?;
         let actor = parse(&args.actor)?;
-        let (dir, _lock, mut graph) = self.writing()?;
-        let generation = graph.release(id, actor).map_err(bad)?;
-        let warnings = self.stored(&dir, &graph)?;
-        Ok(Json::noted(
-            ClaimRow {
-                id: id.to_hex(),
-                generation,
-            },
-            warnings,
-        ))
+        let this = self.clone();
+        run_blocking(move || {
+            let (dir, _lock, mut graph) = this.writing()?;
+            let generation = graph.release(id, actor).map_err(bad)?;
+            let (_graph, warnings) = this.stored(&dir, graph)?;
+            Ok(Json::noted(
+                ClaimRow {
+                    id: id.to_hex(),
+                    generation,
+                },
+                warnings,
+            ))
+        })
+        .await
     }
 
     #[tool(
@@ -505,16 +686,20 @@ impl ClaimdagServer {
     ) -> Result<Json<ClaimRow>, Fail> {
         let id = parse(&args.id)?;
         let actor = parse(&args.actor)?;
-        let (dir, _lock, mut graph) = self.writing()?;
-        let generation = graph.reopen(id, actor).map_err(bad)?;
-        let warnings = self.stored(&dir, &graph)?;
-        Ok(Json::noted(
-            ClaimRow {
-                id: id.to_hex(),
-                generation,
-            },
-            warnings,
-        ))
+        let this = self.clone();
+        run_blocking(move || {
+            let (dir, _lock, mut graph) = this.writing()?;
+            let generation = graph.reopen(id, actor).map_err(bad)?;
+            let (_graph, warnings) = this.stored(&dir, graph)?;
+            Ok(Json::noted(
+                ClaimRow {
+                    id: id.to_hex(),
+                    generation,
+                },
+                warnings,
+            ))
+        })
+        .await
     }
 
     #[tool(
@@ -543,51 +728,54 @@ impl ClaimdagServer {
                 )));
             }
         };
-        let (dir, _lock, mut graph) = self.writing()?;
-        graph
-            .complete(
-                id,
-                status,
-                args.summary.as_deref().unwrap_or(""),
-                actor,
-                args.generation,
-            )
-            .map_err(bad)?;
-        let warnings = self.stored(&dir, &graph)?;
-        if let Some(node) = graph.get(id) {
-            let now = now_unix();
-            let depth = graph.critical_depth();
-            // A finished node has nothing unfinished below it that it is holding
-            // up, which is exactly what the depth of zero says.
-            let below = depth.get(&node.id).copied().unwrap_or(0);
-            return Ok(Json::noted(row(node, now, below), warnings));
-        }
-        // Prune drops a finished node and remembers only the status it
-        // finished with. The command line answers "already terminal and
-        // pruned; nothing changed". This row is that answer, so a retry is
-        // not an error. The node is gone, so the summary, assignee and
-        // dependencies are empty, and it is not held.
-        let was = graph
-            .pruned(id)
-            .ok_or_else(|| bad("complete: the node went missing".into()))?;
-        Ok(Json::noted(
-            NodeRow {
-                id: id.to_hex(),
-                status: was.as_str().to_string(),
-                summary: String::new(),
-                assignee: None,
-                // Release of a pruned node answers generation 0: the node is no
-                // longer in the graph, so there is no generation to carry.
-                generation: 0,
-                blocked_by: Vec::new(),
-                quiet_seconds: None,
-                // There is no chain left to measure. A node that
-                // `critical_depth` does not hold is reported as zero on the
-                // live path too.
-                waiting_below: 0,
-            },
-            warnings,
-        ))
+        let summary = args.summary;
+        let generation = args.generation;
+        let this = self.clone();
+        run_blocking(move || {
+            let (dir, _lock, mut graph) = this.writing()?;
+            graph
+                .complete(
+                    id,
+                    status,
+                    summary.as_deref().unwrap_or(""),
+                    actor,
+                    generation,
+                )
+                .map_err(bad)?;
+            let (graph, warnings) = this.stored(&dir, graph)?;
+            if let Some(node) = graph.get(id) {
+                let now = now_unix();
+                let below = graph.critical_depth_of(node.id);
+                return Ok(Json::noted(row(node, now, below), warnings));
+            }
+            // Prune drops a finished node and remembers only the status it
+            // finished with. The command line answers "already terminal and
+            // pruned; nothing changed". This row is that answer, so a retry is
+            // not an error. The node is gone, so the summary, assignee and
+            // dependencies are empty, and it is not held.
+            let was = graph
+                .pruned(id)
+                .ok_or_else(|| bad("complete: the node went missing".into()))?;
+            Ok(Json::noted(
+                NodeRow {
+                    id: id.to_hex(),
+                    status: was.as_str().to_string(),
+                    summary: String::new(),
+                    assignee: None,
+                    // Release of a pruned node answers generation 0: the node is no
+                    // longer in the graph, so there is no generation to carry.
+                    generation: 0,
+                    blocked_by: Vec::new(),
+                    quiet_seconds: None,
+                    // There is no chain left to measure. A node that
+                    // `critical_depth` does not hold is reported as zero on the
+                    // live path too.
+                    waiting_below: 0,
+                },
+                warnings,
+            ))
+        })
+        .await
     }
 
     #[tool(
@@ -604,17 +792,22 @@ impl ClaimdagServer {
         &self,
         Parameters(args): Parameters<ReclaimArgs>,
     ) -> Result<Json<Vec<String>>, Fail> {
-        let (dir, _lock, mut graph) = self.writing()?;
-        let handed = graph.reclaim(args.lease_seconds);
-        let warnings = if !handed.is_empty() {
-            self.stored(&dir, &graph)?
-        } else {
-            Vec::new()
-        };
-        Ok(Json::noted(
-            handed.iter().map(|id| id.to_hex()).collect(),
-            warnings,
-        ))
+        let lease_seconds = args.lease_seconds;
+        let this = self.clone();
+        run_blocking(move || {
+            let (dir, _lock, mut graph) = this.writing()?;
+            let handed = graph.reclaim(lease_seconds);
+            let warnings = if !handed.is_empty() {
+                this.stored(&dir, graph)?.1
+            } else {
+                Vec::new()
+            };
+            Ok(Json::noted(
+                handed.iter().map(|id| id.to_hex()).collect(),
+                warnings,
+            ))
+        })
+        .await
     }
 
     #[tool(
@@ -630,20 +823,24 @@ impl ClaimdagServer {
         Parameters(args): Parameters<GetArgs>,
     ) -> Result<Json<ReadNode>, Fail> {
         let id = parse(&args.id)?;
-        let graph = self.reading()?;
-        if graph.get(id).is_some() {
-            return Ok(Json::plain(ReadNode::Row(shown(&graph, id)?)));
-        }
-        if let Some(was) = graph.pruned(id) {
-            return Ok(Json::plain(ReadNode::Pruned(PrunedNode {
-                id: id.to_hex(),
-                status: was.as_str().to_string(),
-            })));
-        }
-        Err(bad(format!(
-            "get: unknown id {}. claimdag list --all",
-            id.to_hex()
-        )))
+        let this = self.clone();
+        run_blocking(move || {
+            let graph = this.reading()?;
+            if graph.get(id).is_some() {
+                return Ok(Json::plain(ReadNode::Row(shown(&graph, id)?)));
+            }
+            if let Some(was) = graph.pruned(id) {
+                return Ok(Json::plain(ReadNode::Pruned(PrunedNode {
+                    id: id.to_hex(),
+                    status: was.as_str().to_string(),
+                })));
+            }
+            Err(bad(format!(
+                "get: unknown id {}. claimdag list --all",
+                id.to_hex()
+            )))
+        })
+        .await
     }
 
     // Minting with no id is a new node on every call, so repeating it is not
@@ -690,33 +887,37 @@ impl ClaimdagServer {
                 WorkStatus::parse_str(raw).ok_or_else(|| invalid(format!("bad status {raw}")))?,
             ),
         };
-        let (dir, _lock, mut graph) = self.writing()?;
-        let present = graph.get(id).map(|node| node.status);
-        // Omitting status keeps the node's status. A minted node has none yet,
-        // and todo is the status a node is created with; the dependencies then
-        // decide whether it is ready. Unset kind leaves a stored kind alone,
-        // and a new node is a task, the command line's default.
-        let status = status.unwrap_or_else(|| present.unwrap_or(WorkStatus::Todo));
-        let kind = kind.unwrap_or(if present.is_some() {
-            WorkKind::Unset
-        } else {
-            WorkKind::Task
-        });
-        let id = graph
-            .upsert(
-                id,
-                WorkFields {
-                    kind,
-                    status,
-                    role,
-                    parent,
-                    actor,
-                    summary: &summary,
-                },
-            )
-            .map_err(bad)?;
-        let warnings = self.stored(&dir, &graph)?;
-        Ok(Json::noted(shown(&graph, id)?, warnings))
+        let this = self.clone();
+        run_blocking(move || {
+            let (dir, _lock, mut graph) = this.writing()?;
+            let present = graph.get(id).map(|node| node.status);
+            // Omitting status keeps the node's status. A minted node has none yet,
+            // and todo is the status a node is created with; the dependencies then
+            // decide whether it is ready. Unset kind leaves a stored kind alone,
+            // and a new node is a task, the command line's default.
+            let status = status.unwrap_or_else(|| present.unwrap_or(WorkStatus::Todo));
+            let kind = kind.unwrap_or(if present.is_some() {
+                WorkKind::Unset
+            } else {
+                WorkKind::Task
+            });
+            let id = graph
+                .upsert(
+                    id,
+                    WorkFields {
+                        kind,
+                        status,
+                        role,
+                        parent,
+                        actor,
+                        summary: &summary,
+                    },
+                )
+                .map_err(bad)?;
+            let (graph, warnings) = this.stored(&dir, graph)?;
+            Ok(Json::noted(shown(&graph, id)?, warnings))
+        })
+        .await
     }
 
     #[tool(
@@ -742,12 +943,16 @@ impl ClaimdagServer {
                 EdgeKind::parse_str(raw).ok_or_else(|| invalid(format!("bad kind {raw}")))?
             }
         };
-        let (dir, _lock, mut graph) = self.writing()?;
-        graph
-            .link_edge(parent, child, kind, actor)
-            .map_err(|err| bad(err.to_string()))?;
-        let warnings = self.stored(&dir, &graph)?;
-        Ok(Json::noted(shown(&graph, child)?, warnings))
+        let this = self.clone();
+        run_blocking(move || {
+            let (dir, _lock, mut graph) = this.writing()?;
+            graph
+                .link_edge(parent, child, kind, actor)
+                .map_err(|err| bad(err.to_string()))?;
+            let (graph, warnings) = this.stored(&dir, graph)?;
+            Ok(Json::noted(shown(&graph, child)?, warnings))
+        })
+        .await
     }
 
     #[tool(
@@ -767,10 +972,14 @@ impl ClaimdagServer {
         let parent = parse(&args.parent)?;
         let child = parse(&args.child)?;
         let actor = parse(&args.actor)?;
-        let (dir, _lock, mut graph) = self.writing()?;
-        graph.unlink_dep(parent, child, actor).map_err(bad)?;
-        let warnings = self.stored(&dir, &graph)?;
-        Ok(Json::noted(shown(&graph, child)?, warnings))
+        let this = self.clone();
+        run_blocking(move || {
+            let (dir, _lock, mut graph) = this.writing()?;
+            graph.unlink_dep(parent, child, actor).map_err(bad)?;
+            let (graph, warnings) = this.stored(&dir, graph)?;
+            Ok(Json::noted(shown(&graph, child)?, warnings))
+        })
+        .await
     }
 }
 
@@ -1343,5 +1552,86 @@ mod tests {
         } else {
             sorted[n / 2] as f64
         }
+    }
+
+    #[tokio::test]
+    async fn resident_cache_reuses_unchanged_snapshot_and_tracks_updates() {
+        let (dir, server) = seat();
+        let node = work(dir.path(), "cached work");
+
+        let g1 = server.reading().expect("first read");
+        let g2 = server.reading().expect("second read");
+        assert!(
+            Arc::ptr_eq(&g1, &g2),
+            "unchanged snapshot should reuse resident Arc<WorkGraph>"
+        );
+
+        // Concurrent read-only tool calls share the cached graph over spawn_blocking.
+        let (ready_res, list_res, get_res) = tokio::join!(
+            server.claimdag_ready(),
+            server.claimdag_list(Parameters(ListArgs { all: Some(false) })),
+            server.claimdag_get(Parameters(GetArgs { id: node.to_hex() })),
+        );
+        assert_eq!(ready_res.expect("ready").0.len(), 1);
+        assert_eq!(list_res.expect("list").0.len(), 1);
+        assert!(matches!(get_res.expect("get").0, ReadNode::Row(_)));
+
+        // Write tool updates resident cache immediately; subsequent read hits the updated Arc.
+        let me = WorkId { hi: 9, lo: 9 }.to_hex();
+        server
+            .claimdag_claim(Parameters(ClaimArgs {
+                id: node.to_hex(),
+                assignee: me,
+                generation: None,
+            }))
+            .await
+            .expect("claim");
+        let g3 = server.reading().expect("read after claim");
+        assert!(
+            !Arc::ptr_eq(&g1, &g3),
+            "write tool must replace resident Arc<WorkGraph>"
+        );
+        assert_eq!(g3.get(node).expect("node").status, WorkStatus::Claimed);
+        let g4 = server.reading().expect("second read after claim");
+        assert!(
+            Arc::ptr_eq(&g3, &g4),
+            "subsequent read after write must reuse cached Arc<WorkGraph>"
+        );
+
+        // External update to work.bin invalidates cache.
+        let extra = work(dir.path(), "external write");
+        let g5 = server.reading().expect("read after external work.bin");
+        assert!(
+            !Arc::ptr_eq(&g3, &g5),
+            "external work.bin update must invalidate cache"
+        );
+        assert!(g5.get(extra).is_some());
+
+        // External update to pruned.log invalidates cache even when work.bin is untouched.
+        let gone = WorkId { hi: 55, lo: 55 };
+        assert!(g5.pruned(gone).is_none());
+        std::fs::write(
+            dir.path().join(PRUNED_LOG),
+            format!("{} failed\n", gone.to_hex()),
+        )
+        .expect("write pruned.log");
+        let got = server
+            .claimdag_get(Parameters(GetArgs { id: gone.to_hex() }))
+            .await
+            .expect("pruned get");
+        match got.0 {
+            ReadNode::Pruned(pruned) => {
+                assert_eq!(pruned.id, gone.to_hex());
+                assert_eq!(pruned.status, "failed");
+            }
+            ReadNode::Row(_) => panic!("expected pruned entry"),
+        }
+
+        // Removing work.bin invalidates cache and returns an Absent refusal.
+        std::fs::remove_file(dir.path().join(claimdag::SNAP_BIN)).expect("remove work.bin");
+        assert!(
+            server.claimdag_ready().await.is_err(),
+            "removed snapshot must refuse rather than serve stale cache"
+        );
     }
 }
