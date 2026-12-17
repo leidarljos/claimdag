@@ -17,6 +17,7 @@ use serde::Serialize;
 use crate::args::*;
 
 const PRUNED_LOG: &str = "pruned.log";
+const SCHEDULE_TSV: &str = claimdag::SCHEDULE_FILE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileStamp {
@@ -62,7 +63,7 @@ impl FileStamp {
     }
 }
 
-fn stat_graph_files(dir: &Path) -> Option<(FileStamp, Option<FileStamp>)> {
+fn stat_graph_files(dir: &Path) -> Option<(FileStamp, Option<FileStamp>, Option<FileStamp>)> {
     let snap_meta = std::fs::metadata(dir.join(claimdag::SNAP_BIN)).ok()?;
     if !snap_meta.is_file() {
         return None;
@@ -72,13 +73,18 @@ fn stat_graph_files(dir: &Path) -> Option<(FileStamp, Option<FileStamp>)> {
         .ok()
         .filter(std::fs::Metadata::is_file)
         .map(|meta| FileStamp::from_metadata(&meta));
-    Some((snap, pruned))
+    let schedule = std::fs::metadata(dir.join(SCHEDULE_TSV))
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map(|meta| FileStamp::from_metadata(&meta));
+    Some((snap, pruned, schedule))
 }
 
 struct CachedGraph {
     dir: PathBuf,
     snap: FileStamp,
     pruned: Option<FileStamp>,
+    schedule: Option<FileStamp>,
     graph: Arc<WorkGraph>,
 }
 
@@ -147,6 +153,110 @@ pub struct ClaimRow {
     /// The token to carry. Pass it to `complete`, and a reclaim while you were
     /// away will refuse the finish rather than let it through.
     pub generation: u64,
+}
+
+/// One active node's CPM schedule metrics.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct ScheduleNodeRow {
+    /// 32 hex characters.
+    pub id: String,
+    /// Node summary text.
+    pub summary: String,
+    /// Earliest start time.
+    pub es: u32,
+    /// Earliest finish time.
+    pub ef: u32,
+    /// Latest start time without delaying overall makespan.
+    pub ls: u32,
+    /// Latest finish time without delaying overall makespan.
+    pub lf: u32,
+    /// Total float (`ls - es`).
+    pub total_float: u32,
+    /// Free float before delaying any immediate successor.
+    pub free_float: u32,
+    /// Whether this node sits on a critical path.
+    pub critical: bool,
+    /// Zero-based topological execution wave index.
+    pub wave: u32,
+}
+
+/// One conflict-free worker shard inside a planned wave.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct ShardRow {
+    /// Zero-based shard index inside the wave.
+    pub index: usize,
+    /// Ordered 32-hex node ids assigned to this shard.
+    pub items: Vec<String>,
+    /// Normalized resource scopes owned by this shard.
+    pub scopes: Vec<String>,
+    /// Sum of item weights in this shard.
+    pub weight: u64,
+    /// Whether this shard contains a CPM-critical node.
+    pub critical: bool,
+    /// Whether any node in this shard has no declared resource scopes.
+    pub has_unscoped: bool,
+}
+
+/// One topological wave of packed worker shards.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct WaveRow {
+    /// Zero-based wave index.
+    pub index: usize,
+    /// Conflict-free shards scheduled concurrently in this wave.
+    pub shards: Vec<ShardRow>,
+    /// Sum of shard weights across this wave.
+    pub total_weight: u64,
+    /// Maximum shard weight in this wave.
+    pub max_shard_weight: u64,
+}
+
+/// One active node fenced out of immediate dispatch by a live claim.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct WaitRow {
+    /// Blocked node id (32 hex characters).
+    pub item: String,
+    /// Blocking holder ids (32 hex characters).
+    pub holders: Vec<String>,
+    /// Colliding resource scopes or blocking dependency ids.
+    pub shared: Vec<String>,
+}
+
+/// Complete K-worker conflict-clustered wave plan.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct WavePlanRow {
+    /// Effective worker count used for LPT sharding.
+    pub workers: usize,
+    /// Whether live claimed/running nodes were fenced into `waits`.
+    pub fence_active: bool,
+    /// Ordered execution waves of conflict-free shards.
+    pub waves: Vec<WaveRow>,
+    /// Active nodes waiting on live claims.
+    pub waits: Vec<WaitRow>,
+    /// Free nodes with no declared resource scopes.
+    pub unscoped: Vec<String>,
+}
+
+/// CPM schedule report with optional K-worker conflict-clustered wave plan.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct ScheduleRow {
+    /// Total active work (`W`, sum of weights).
+    pub total_work: usize,
+    /// Critical path span (`D`).
+    pub makespan: u32,
+    /// Average parallelism bound `W / D`.
+    pub work_span_ratio: f64,
+    /// Maximum concurrent width across topological waves.
+    pub max_parallelism: usize,
+    /// One deterministic longest critical path (32-hex node ids).
+    pub critical_path: Vec<String>,
+    /// Topological execution waves (lists of 32-hex node ids).
+    pub waves: Vec<Vec<String>>,
+    /// Transitive-reduction redundant edges `[parent, child]`.
+    pub redundant_edges: Vec<[String; 2]>,
+    /// Per-node CPM schedule metrics sorted by `(wave, total_float, id)`.
+    pub nodes: Vec<ScheduleNodeRow>,
+    /// K-worker conflict-clustered wave plan, populated when `workers` is passed.
+    pub wave_plan: Option<WavePlanRow>,
 }
 
 fn row(node: &WorkNode, now: u64, waiting_below: u32) -> NodeRow {
@@ -328,6 +438,7 @@ impl ClaimdagServer {
         dir: PathBuf,
         snap: FileStamp,
         pruned: Option<FileStamp>,
+        schedule: Option<FileStamp>,
         graph: Arc<WorkGraph>,
     ) {
         let mut guard = self
@@ -338,6 +449,7 @@ impl ClaimdagServer {
             dir,
             snap,
             pruned,
+            schedule,
             graph,
         });
     }
@@ -358,11 +470,12 @@ impl ClaimdagServer {
     /// claimable", because those are opposite answers: one is a quiet seat and
     /// the other is a caller pointed at the wrong place.
     ///
-    /// Reuses a resident `Arc<WorkGraph>` when `work.bin` (and `pruned.log`)
-    /// metadata `(len, mtime, dev, ino)` and directory path are unchanged.
+    /// Reuses a resident `Arc<WorkGraph>` when `work.bin`, `pruned.log`, and
+    /// `schedule.tsv` metadata `(len, mtime, dev, ino)` and directory path are
+    /// unchanged.
     fn reading(&self) -> Result<Arc<WorkGraph>, Fail> {
         let dir = self.dir();
-        let Some((snap, pruned)) = stat_graph_files(&dir) else {
+        let Some((snap, pruned, schedule)) = stat_graph_files(&dir) else {
             self.invalidate_cache(&dir);
             return WorkGraph::open_dir(&dir)
                 .map(Arc::new)
@@ -373,10 +486,12 @@ impl ClaimdagServer {
                 .cache
                 .read()
                 .unwrap_or_else(|poison| poison.into_inner());
-            if let Some(entry) = guard
-                .as_ref()
-                .filter(|entry| entry.dir == dir && entry.snap == snap && entry.pruned == pruned)
-            {
+            if let Some(entry) = guard.as_ref().filter(|entry| {
+                entry.dir == dir
+                    && entry.snap == snap
+                    && entry.pruned == pruned
+                    && entry.schedule == schedule
+            }) {
                 return Ok(Arc::clone(&entry.graph));
             }
         }
@@ -387,7 +502,7 @@ impl ClaimdagServer {
                 return Err(bad(absent.to_string()));
             }
         };
-        self.update_cache(dir, snap, pruned, Arc::clone(&graph));
+        self.update_cache(dir, snap, pruned, schedule, Arc::clone(&graph));
         Ok(graph)
     }
 
@@ -440,8 +555,14 @@ impl ClaimdagServer {
         }
         let graph = Arc::new(graph);
         match stat_graph_files(dir) {
-            Some((snap, pruned)) => {
-                self.update_cache(dir.to_path_buf(), snap, pruned, Arc::clone(&graph));
+            Some((snap, pruned, schedule)) => {
+                self.update_cache(
+                    dir.to_path_buf(),
+                    snap,
+                    pruned,
+                    schedule,
+                    Arc::clone(&graph),
+                );
             }
             None => self.invalidate_cache(dir),
         }
@@ -887,6 +1008,11 @@ impl ClaimdagServer {
                 WorkStatus::parse_str(raw).ok_or_else(|| invalid(format!("bad status {raw}")))?,
             ),
         };
+        let weight = args.weight;
+        if weight == Some(0) {
+            return Err(invalid("weight must be at least 1".into()));
+        }
+        let resources = args.resources;
         let this = self.clone();
         run_blocking(move || {
             let (dir, _lock, mut graph) = this.writing()?;
@@ -902,7 +1028,7 @@ impl ClaimdagServer {
                 WorkKind::Task
             });
             let id = graph
-                .upsert(
+                .upsert_with_schedule(
                     id,
                     WorkFields {
                         kind,
@@ -912,6 +1038,8 @@ impl ClaimdagServer {
                         actor,
                         summary: &summary,
                     },
+                    weight,
+                    resources,
                 )
                 .map_err(bad)?;
             let (graph, warnings) = this.stored(&dir, graph)?;
@@ -978,6 +1106,100 @@ impl ClaimdagServer {
             graph.unlink_dep(parent, child, actor).map_err(bad)?;
             let (graph, warnings) = this.stored(&dir, graph)?;
             Ok(Json::noted(shown(&graph, child)?, warnings))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Compute the Critical Path Method (CPM) schedule over active nodes: ES/EF/LS/LF, floats, critical path, topological waves, Brent W/D ratio, and redundant edges. Pass workers to also plan K-worker conflict-clustered wave shards and live-claim waits.",
+        annotations(
+            title = "Schedule and wave plan",
+            read_only_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn claimdag_schedule(
+        &self,
+        Parameters(args): Parameters<ScheduleArgs>,
+    ) -> Result<Json<ScheduleRow>, Fail> {
+        let workers = args.workers;
+        let fence_active = args.fence_active.unwrap_or(true);
+        let this = self.clone();
+        run_blocking(move || {
+            let graph = this.reading()?;
+            let rep = graph.schedule_report();
+            let wave_plan = workers.map(|k| {
+                let plan = graph.wave_plan(k, fence_active);
+                WavePlanRow {
+                    workers: plan.workers,
+                    fence_active: plan.fence_active,
+                    waves: plan
+                        .waves
+                        .into_iter()
+                        .map(|w| WaveRow {
+                            index: w.index,
+                            shards: w
+                                .shards
+                                .into_iter()
+                                .map(|s| ShardRow {
+                                    index: s.index,
+                                    items: s.items.into_iter().map(WorkId::to_hex).collect(),
+                                    scopes: s.scopes,
+                                    weight: s.weight,
+                                    critical: s.critical,
+                                    has_unscoped: s.has_unscoped,
+                                })
+                                .collect(),
+                            total_weight: w.total_weight,
+                            max_shard_weight: w.max_shard_weight,
+                        })
+                        .collect(),
+                    waits: plan
+                        .waits
+                        .into_iter()
+                        .map(|w| WaitRow {
+                            item: w.item.to_hex(),
+                            holders: w.holders.into_iter().map(WorkId::to_hex).collect(),
+                            shared: w.shared,
+                        })
+                        .collect(),
+                    unscoped: plan.unscoped.into_iter().map(WorkId::to_hex).collect(),
+                }
+            });
+            Ok(Json::plain(ScheduleRow {
+                total_work: rep.total_work,
+                makespan: rep.makespan,
+                work_span_ratio: rep.work_span_ratio,
+                max_parallelism: rep.max_parallelism,
+                critical_path: rep.critical_path.into_iter().map(WorkId::to_hex).collect(),
+                waves: rep
+                    .waves
+                    .into_iter()
+                    .map(|w| w.into_iter().map(WorkId::to_hex).collect())
+                    .collect(),
+                redundant_edges: rep
+                    .redundant_edges
+                    .into_iter()
+                    .map(|(u, v)| [u.to_hex(), v.to_hex()])
+                    .collect(),
+                nodes: rep
+                    .nodes
+                    .into_iter()
+                    .map(|n| ScheduleNodeRow {
+                        id: n.id.to_hex(),
+                        summary: n.summary,
+                        es: n.es,
+                        ef: n.ef,
+                        ls: n.ls,
+                        lf: n.lf,
+                        total_float: n.total_float,
+                        free_float: n.free_float,
+                        critical: n.critical,
+                        wave: n.wave,
+                    })
+                    .collect(),
+                wave_plan,
+            }))
         })
         .await
     }
@@ -1626,6 +1848,21 @@ mod tests {
             }
             ReadNode::Row(_) => panic!("expected pruned entry"),
         }
+
+        // External update to schedule.tsv invalidates cache even when work.bin is untouched.
+        std::fs::write(
+            dir.path().join(SCHEDULE_TSV),
+            format!("claimdag-schedule/v1\n{}\t7\tcrates/core\n", extra.to_hex()),
+        )
+        .expect("write schedule.tsv");
+        let g6 = server.reading().expect("read after external schedule.tsv");
+        assert!(
+            !Arc::ptr_eq(&g5, &g6),
+            "external schedule.tsv update must invalidate cache"
+        );
+        let extra_node = g6.get(extra).expect("extra node");
+        assert_eq!(extra_node.weight, 7);
+        assert_eq!(extra_node.resources, vec!["crates/core"]);
 
         // Removing work.bin invalidates cache and returns an Absent refusal.
         std::fs::remove_file(dir.path().join(claimdag::SNAP_BIN)).expect("remove work.bin");

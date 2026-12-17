@@ -16,11 +16,13 @@ mod label;
 mod seat;
 mod snap;
 
-pub use cpm::{LeaseStatus, NodeSchedule, ScheduleReport};
+pub use cpm::{
+    ClaimShard, ClaimWait, ClaimWave, ClaimWavePlan, LeaseStatus, NodeSchedule, ScheduleReport,
+};
 pub use graph::DEFAULT_LEASE_SECS;
 pub use graph::{
     role_affinity_tier, Absent, EdgeKind, Fault, WorkFields, WorkGraph, WorkKind, WorkLedgerEntry,
-    WorkNode, WorkRole, WorkStatus, CYCLE_EXIT, SNAP_FILE,
+    WorkNode, WorkRole, WorkStatus, CYCLE_EXIT, SCHEDULE_FILE, SNAP_FILE,
 };
 pub use id::{mint_work_id, WorkId};
 pub use label::{append as append_warn, emit as emit_warn, line as warn_line, FILE as WARN_LOG};

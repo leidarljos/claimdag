@@ -69,9 +69,16 @@ const TMP: &str = "/tmp";
 /// only when that list changes.
 const ELSEWHERE: &str = "elsewhere";
 
-/// What a graph directory keeps besides its lock: the snapshot, the log of
-/// forced calls, the warning lines, and the pane's names.
-const KEPT: [&str; 4] = [SNAP_BIN, "forced.log", crate::WARN_LOG, "handles.json"];
+/// What a graph directory keeps besides its lock: the snapshot, optional
+/// scheduling metadata, the log of forced calls, the warning lines, and the
+/// pane's names.
+const KEPT: [&str; 5] = [
+    SNAP_BIN,
+    crate::SCHEDULE_FILE,
+    "forced.log",
+    crate::WARN_LOG,
+    "handles.json",
+];
 
 fn euid() -> u32 {
     // SAFETY: geteuid has no preconditions and cannot fail.
