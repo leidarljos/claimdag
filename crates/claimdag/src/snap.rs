@@ -305,6 +305,8 @@ fn node_from_reader(r: claimdag_capnp::node::Reader<'_>) -> Result<WorkNode, Str
         finished_unix: r.get_finished_unix(),
         summary,
         archived: r.get_archived(),
+        weight: 1,
+        resources: Vec::new(),
     })
 }
 
@@ -462,6 +464,8 @@ mod tests {
             finished_unix: 0,
             summary: "capnp wire".into(),
             archived: false,
+            weight: 1,
+            resources: Vec::new(),
         };
         let one = encode_node_capnp(&node).unwrap();
         let back_one = decode_node_capnp(&one).unwrap();

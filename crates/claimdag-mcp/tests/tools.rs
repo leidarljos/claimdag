@@ -59,6 +59,42 @@ const NODE_FIELDS: &[&str] = &[
     "waiting_below",
 ];
 const CLAIM_FIELDS: &[&str] = &["generation", "id"];
+const SCHEDULE_FIELDS: &[&str] = &[
+    "critical",
+    "critical_path",
+    "ef",
+    "es",
+    "fence_active",
+    "free_float",
+    "has_unscoped",
+    "holders",
+    "id",
+    "index",
+    "item",
+    "items",
+    "lf",
+    "ls",
+    "makespan",
+    "max_parallelism",
+    "max_shard_weight",
+    "nodes",
+    "redundant_edges",
+    "scopes",
+    "shards",
+    "shared",
+    "summary",
+    "total_float",
+    "total_weight",
+    "total_work",
+    "unscoped",
+    "waits",
+    "wave",
+    "wave_plan",
+    "waves",
+    "weight",
+    "work_span_ratio",
+    "workers",
+];
 
 const TOOLS: &[&str] = &[
     "claimdag_claim",
@@ -73,6 +109,7 @@ const TOOLS: &[&str] = &[
     "claimdag_release",
     "claimdag_renew",
     "claimdag_reopen",
+    "claimdag_schedule",
     "claimdag_unlink",
     "claimdag_upsert",
 ];
@@ -145,7 +182,17 @@ fn input_fields(tool: &str) -> &'static [&'static str] {
         "claimdag_ready_balanced" => &["assignee", "balanced", "role", "slack"],
         "claimdag_list" => &["all"],
         "claimdag_get" => &["id"],
-        "claimdag_upsert" => &["actor", "id", "kind", "parent", "role", "status", "summary"],
+        "claimdag_upsert" => &[
+            "actor",
+            "id",
+            "kind",
+            "parent",
+            "resources",
+            "role",
+            "status",
+            "summary",
+            "weight",
+        ],
         "claimdag_link" => &["actor", "child", "kind", "parent"],
         "claimdag_unlink" => &["actor", "child", "parent"],
         "claimdag_claim" => &["assignee", "generation", "id"],
@@ -153,6 +200,7 @@ fn input_fields(tool: &str) -> &'static [&'static str] {
         "claimdag_renew" | "claimdag_release" | "claimdag_reopen" => &["actor", "id"],
         "claimdag_complete" => &["actor", "generation", "id", "status", "summary"],
         "claimdag_reclaim" => &["lease_seconds"],
+        "claimdag_schedule" => &["fence_active", "workers"],
         other => panic!("no input fields for {other}"),
     }
 }
@@ -174,6 +222,7 @@ fn output_fields(tool: &str) -> &'static [&'static str] {
         | "claimdag_reopen" => CLAIM_FIELDS,
         // A list of id strings has no object fields.
         "claimdag_reclaim" => &[],
+        "claimdag_schedule" => SCHEDULE_FIELDS,
         other => panic!("no output fields for {other}"),
     }
 }
@@ -1011,4 +1060,108 @@ fn a_warning_is_a_text_block_in_the_tool_result() {
     assert_eq!(text(field(&done, "status")), "done");
     let log = std::fs::read_to_string(dir.path().join("warn.log")).expect("warn.log");
     assert!(log.contains("allow\twarn\tno-actor\t"), "{log}");
+}
+
+/// Weighted CPM, conflict-clustered K-worker wave shards, and live-claim waits over MCP.
+#[test]
+fn schedule_reports_weighted_cpm_wave_shards_and_live_claim_waits() {
+    let dir = tempfile::tempdir().expect("scratch dir");
+    let mut seat = Seat::start(dir.path());
+    seat.handshake();
+
+    let actor = WRITER;
+    seat.rpc_err(
+        "claimdag_upsert",
+        &format!(r#"{{"summary":"bad","actor":"{actor}","weight":0}}"#),
+        INVALID_PARAMS,
+        "weight must be at least 1",
+    );
+
+    let held = seat.answer(
+        "claimdag_upsert",
+        &format!(
+            r#"{{"summary":"held","actor":"{actor}","weight":4,"resources":["crates/core/src/**"]}}"#
+        ),
+    );
+    let blocked = seat.answer(
+        "claimdag_upsert",
+        &format!(
+            r#"{{"summary":"blocked","actor":"{actor}","weight":2,"resources":["crates/core/src/lib.rs"]}}"#
+        ),
+    );
+    let shared_a = seat.answer(
+        "claimdag_upsert",
+        &format!(
+            r#"{{"summary":"shared-a","actor":"{actor}","weight":5,"resources":["crates/cli/src/main.rs"]}}"#
+        ),
+    );
+    let shared_b = seat.answer(
+        "claimdag_upsert",
+        &format!(
+            r#"{{"summary":"shared-b","actor":"{actor}","weight":4,"resources":["crates/cli/src/**"]}}"#
+        ),
+    );
+    let indep = seat.answer(
+        "claimdag_upsert",
+        &format!(
+            r#"{{"summary":"indep","actor":"{actor}","weight":8,"resources":["crates/mcp/src/server.rs"]}}"#
+        ),
+    );
+
+    let id_held = id_of(&held).to_string();
+    let id_blocked = id_of(&blocked).to_string();
+    let id_shared_a = id_of(&shared_a).to_string();
+    let id_shared_b = id_of(&shared_b).to_string();
+    let id_indep = id_of(&indep).to_string();
+
+    seat.answer(
+        "claimdag_claim",
+        &format!(r#"{{"id":"{id_held}","assignee":"{WRITER}"}}"#),
+    );
+
+    // Without workers, returns weighted CPM schedule with wave_plan = null.
+    let plain = seat.answer("claimdag_schedule", "{}");
+    assert_eq!(num(field(&plain, "total_work")), 23);
+    assert_eq!(num(field(&plain, "makespan")), 8);
+    assert!(field(&plain, "wave_plan").is_null(), "{plain}");
+
+    // With workers = 2, live-claim fencing puts `blocked` into waits and clusters shared_a + shared_b.
+    let planned = seat.answer("claimdag_schedule", r#"{"workers":2}"#);
+    let wp = field(&planned, "wave_plan");
+    assert_eq!(num(field(wp, "workers")), 2);
+    assert_eq!(field(wp, "fence_active"), &Value::Bool(true));
+
+    let waits = items(field(wp, "waits"));
+    assert_eq!(waits.len(), 1, "{wp}");
+    assert_eq!(text(field(&waits[0], "item")), id_blocked);
+    let holders: Vec<&str> = items(field(&waits[0], "holders"))
+        .iter()
+        .map(text)
+        .collect();
+    assert_eq!(holders, vec![WRITER]);
+
+    let waves = items(field(wp, "waves"));
+    assert_eq!(waves.len(), 1, "{wp}");
+    assert_eq!(num(field(&waves[0], "total_weight")), 17);
+    assert_eq!(num(field(&waves[0], "max_shard_weight")), 9);
+    let shards = items(field(&waves[0], "shards"));
+    assert_eq!(shards.len(), 2, "{wp}");
+    let shared_together = shards.iter().any(|shard| {
+        let s_items: Vec<&str> = items(field(shard, "items")).iter().map(text).collect();
+        s_items.contains(&id_shared_a.as_str()) && s_items.contains(&id_shared_b.as_str())
+    });
+    assert!(shared_together, "{wp}");
+    let indep_present = shards.iter().any(|shard| {
+        items(field(shard, "items"))
+            .iter()
+            .map(text)
+            .any(|id| id == id_indep)
+    });
+    assert!(indep_present, "{wp}");
+
+    // With fence_active = false, no waits are emitted.
+    let unfenced = seat.answer("claimdag_schedule", r#"{"workers":2,"fence_active":false}"#);
+    let uwp = field(&unfenced, "wave_plan");
+    assert_eq!(field(uwp, "fence_active"), &Value::Bool(false));
+    assert!(items(field(uwp, "waits")).is_empty(), "{uwp}");
 }

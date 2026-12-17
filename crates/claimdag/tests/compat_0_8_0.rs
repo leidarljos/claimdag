@@ -48,6 +48,10 @@ fn with_snapshot(name: &str) -> PathBuf {
 fn a_0_8_0_snapshot_reads_back_node_for_node() {
     let dir = with_snapshot("compat-0-8-0-read");
     let graph = WorkGraph::open_dir(&dir).expect("open the 0.8.0 snapshot");
+    for node in graph.list() {
+        assert_eq!(node.weight, 1);
+        assert!(node.resources.is_empty());
+    }
     let got: Vec<String> = graph.list().into_iter().map(describe).collect();
     let want: Vec<&str> = NODES.lines().collect();
     assert_eq!(got, want);

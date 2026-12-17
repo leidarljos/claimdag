@@ -232,18 +232,19 @@ dependencies = [
 
 [[package]]
 name = "claimdag"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "capnp",
  "criterion",
  "libc",
  "memmap2",
+ "wavesched",
  "xxhash-rust",
 ]
 
 [[package]]
 name = "claimdag-cli"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "claimdag",
  "clap",
@@ -253,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "claimdag-mcp"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "claimdag",
@@ -267,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "claimdag-tui"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "claimdag",
  "clap",
@@ -1832,6 +1833,11 @@ checksum = "81941cd78d0c92026c33e5e01312845a4cb1e9af3407f9134b100dd03144103e"
 dependencies = [
  "unicode-ident",
 ]
+
+[[package]]
+name = "wavesched"
+version = "0.1.1"
+source = "git+https://github.com/leidarljos/wavesched.git?tag=v0.1.1#1a16238085079a421eed1f8a557d8b3fd2b5f06b"
 
 [[package]]
 name = "winapi"

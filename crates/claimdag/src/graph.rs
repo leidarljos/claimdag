@@ -115,6 +115,13 @@ const MAX_PRUNED: usize = MAX_WORK_NODES;
 /// `work.bin`, so the snapshot keeps the bytes earlier releases wrote.
 const PRUNED_FILE: &str = "pruned.log";
 
+/// Sidecar metadata file beside `work.bin` storing non-default scheduling
+/// fields (`weight` and `resources`). Omitted when every node uses the
+/// defaults (`weight == 1` and empty `resources`), keeping `work.bin`
+/// byte-identical to earlier releases.
+pub const SCHEDULE_FILE: &str = "schedule.tsv";
+const SCHEDULE_FORMAT_V1: &str = "claimdag-schedule/v1";
+
 /// An id that is not in the snapshot.
 ///
 /// `list --all` is the inventory of ids. The default list hides terminal and
@@ -517,6 +524,10 @@ pub struct WorkNode {
     pub summary: String,
     /// Soft hide. Only legal on a terminal node.
     pub archived: bool,
+    /// Estimated work weight / duration for weighted CPM and wave scheduling (default 1).
+    pub weight: u64,
+    /// Resource scopes touched by this node (e.g. `crates/foo`, `target:gpu`).
+    pub resources: Vec<String>,
 }
 
 impl WorkNode {
@@ -908,6 +919,8 @@ impl WorkGraph {
             finished_unix: 0,
             summary: String::new(),
             archived: false,
+            weight: 1,
+            resources: Vec::new(),
         });
         if entry.status.is_terminal() {
             // Sticky terminal: reject reopen/status forge (client sees error).
@@ -959,6 +972,89 @@ impl WorkGraph {
         self.push_ledger(wid, actor, "upsert");
         self.prune();
         Ok(wid)
+    }
+
+    /// Create or update a node, optionally setting scheduling `weight` (>= 1)
+    /// and/or `resources` scopes. Passing `None` leaves an existing node's
+    /// stored value unchanged (and uses defaults `weight = 1`, `resources = []`
+    /// for a new node).
+    pub fn upsert_with_schedule(
+        &mut self,
+        id: WorkId,
+        fields: WorkFields<'_>,
+        weight: Option<u64>,
+        resources: Option<Vec<String>>,
+    ) -> Result<WorkId, String> {
+        if weight == Some(0) {
+            return Err("upsert: weight must be at least 1".into());
+        }
+        let wid = self.upsert(id, fields)?;
+        if weight.is_some() || resources.is_some() {
+            if let Some(node) = self.nodes.get_mut(&wid) {
+                if let Some(w) = weight {
+                    node.weight = w;
+                }
+                if let Some(res) = resources {
+                    node.resources = normalize_resources(res);
+                }
+            }
+        }
+        Ok(wid)
+    }
+
+    /// Set the work weight / duration estimate for a non-terminal node.
+    /// Weight must be at least 1.
+    pub fn set_weight(&mut self, id: WorkId, weight: u64, actor: WorkId) -> Result<(), String> {
+        if id.is_zero() {
+            return Err("set-weight: zero id".into());
+        }
+        if weight == 0 {
+            return Err("set-weight: weight must be at least 1".into());
+        }
+        let node = self
+            .nodes
+            .get_mut(&id)
+            .ok_or_else(|| unknown_id("set-weight", id))?;
+        if node.status.is_terminal() {
+            return Err(format!(
+                "set-weight: node is terminal. node {} is {}. claimdag reopen {}",
+                id.to_hex(),
+                node.status.as_str(),
+                id.to_hex()
+            ));
+        }
+        node.weight = weight;
+        node.updated_unix = Self::now();
+        self.push_ledger(id, actor, "set-weight");
+        Ok(())
+    }
+
+    /// Replace the resource scopes declared on a non-terminal node.
+    pub fn set_resources(
+        &mut self,
+        id: WorkId,
+        resources: Vec<String>,
+        actor: WorkId,
+    ) -> Result<(), String> {
+        if id.is_zero() {
+            return Err("set-resources: zero id".into());
+        }
+        let node = self
+            .nodes
+            .get_mut(&id)
+            .ok_or_else(|| unknown_id("set-resources", id))?;
+        if node.status.is_terminal() {
+            return Err(format!(
+                "set-resources: node is terminal. node {} is {}. claimdag reopen {}",
+                id.to_hex(),
+                node.status.as_str(),
+                id.to_hex()
+            ));
+        }
+        node.resources = normalize_resources(resources);
+        node.updated_unix = Self::now();
+        self.push_ledger(id, actor, "set-resources");
+        Ok(())
     }
 
     /// Record a hard edge: `parent` finishes before `child`.
@@ -2245,15 +2341,27 @@ impl WorkGraph {
         }
         match crate::snap::read_bin(dir) {
             Ok((next_seq, mint_seq, nodes)) => {
-                Ok(Self::from_loaded(dir, next_seq, mint_seq, nodes))
+                let schedule =
+                    read_schedule(dir).map_err(|why| Absent::Unreadable(dir.to_path_buf(), why))?;
+                Ok(Self::from_loaded(dir, next_seq, mint_seq, nodes, schedule))
             }
             Err(why) => Err(Absent::Unreadable(dir.to_path_buf(), why)),
         }
     }
 
-    fn from_loaded(dir: &Path, next_seq: u64, mint_seq: u64, nodes: Vec<WorkNode>) -> Self {
+    fn from_loaded(
+        dir: &Path,
+        next_seq: u64,
+        mint_seq: u64,
+        nodes: Vec<WorkNode>,
+        mut schedule: IdMap<(u64, Vec<String>)>,
+    ) -> Self {
         let mut map = HashMap::with_capacity_and_hasher(nodes.len(), WorkIdBuildHasher);
-        for node in nodes {
+        for mut node in nodes {
+            if let Some((weight, resources)) = schedule.remove(&node.id) {
+                node.weight = weight.max(1);
+                node.resources = resources;
+            }
             map.insert(node.id, node);
         }
         let mut rev_deps: IdMap<Vec<WorkId>> = IdMap::default();
@@ -2309,15 +2417,20 @@ impl WorkGraph {
     /// [`WorkGraph::open_dir`].
     pub fn load_dir(dir: &Path) -> Self {
         match crate::snap::read_bin(dir) {
-            Ok((next_seq, mint_seq, nodes)) => Self::from_loaded(dir, next_seq, mint_seq, nodes),
+            Ok((next_seq, mint_seq, nodes)) => {
+                let schedule = read_schedule(dir).unwrap_or_default();
+                Self::from_loaded(dir, next_seq, mint_seq, nodes, schedule)
+            }
             Err(_) => Self::default(),
         }
     }
 
-    /// Atomic replace of `$dir/work.bin` (unpacked Cap'n), then the nodes
+    /// Atomic replace of `$dir/work.bin` (unpacked Cap'n), optional
+    /// `$dir/schedule.tsv` for non-default scheduling fields, then the nodes
     /// prune dropped onto `pruned.log`.
     pub fn save_dir(&self, dir: &Path) -> Result<(), String> {
         crate::snap::write_bin(dir, self.next_seq, self.mint_seq, &self.list())?;
+        self.write_schedule(dir)?;
         if !self.dropped.is_empty() {
             // Best effort: a list that is lost or behind only makes a dropped
             // node answer as one never seen, which is no reason to fail a
@@ -2325,6 +2438,58 @@ impl WorkGraph {
             self.write_pruned(dir).ok();
         }
         Ok(())
+    }
+
+    /// Atomically write `$dir/schedule.tsv` when any node carries non-default
+    /// `weight` or `resources`, or remove any stale file when every node uses
+    /// defaults. Keeps `work.bin` byte-identical to earlier releases.
+    fn write_schedule(&self, dir: &Path) -> Result<(), String> {
+        use std::io::Write;
+        let path = dir.join(SCHEDULE_FILE);
+        let mut entries: Vec<&WorkNode> = self
+            .nodes
+            .values()
+            .filter(|n| n.weight != 1 || !n.resources.is_empty())
+            .collect();
+        if entries.is_empty() {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    sync_parent_dir(dir).map_err(|e| format!("{SCHEDULE_FILE}: {e}"))?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("{SCHEDULE_FILE}: {e}")),
+            }
+            return Ok(());
+        }
+        entries.sort_unstable_by_key(|n| n.id);
+        let mut out = String::new();
+        out.push_str(SCHEDULE_FORMAT_V1);
+        out.push('\n');
+        for node in entries {
+            out.push_str(&node.id.to_hex());
+            out.push('\t');
+            out.push_str(&node.weight.max(1).to_string());
+            for res in &node.resources {
+                out.push('\t');
+                out.push_str(&escape_tsv_field(res));
+            }
+            out.push('\n');
+        }
+        static SCHED_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SCHED_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!("{SCHEDULE_FILE}.{}.{seq}.tmp", std::process::id()));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(out.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, &path)?;
+            sync_parent_dir(dir)
+        })();
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        write_res.map_err(|e| format!("{SCHEDULE_FILE}: {e}"))
     }
 
     /// Append what this graph dropped, since a rewrite adds about 0.3 ms to
@@ -2387,6 +2552,94 @@ fn sync_parent_dir(dir: &Path) -> std::io::Result<()> {
         let _ = dir;
         Ok(())
     }
+}
+
+fn normalize_resources(raw: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn escape_tsv_field(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn unescape_tsv_field(raw: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            _ => return Err(format!("{SCHEDULE_FILE}: bad escape sequence")),
+        }
+    }
+    Ok(out)
+}
+
+fn read_schedule(dir: &Path) -> Result<IdMap<(u64, Vec<String>)>, String> {
+    let path = dir.join(SCHEDULE_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(IdMap::default()),
+        Err(err) => return Err(format!("{SCHEDULE_FILE}: {err}")),
+    };
+    let mut lines = text.lines();
+    let Some(header) = lines.next() else {
+        return Ok(IdMap::default());
+    };
+    if header != SCHEDULE_FORMAT_V1 {
+        return Err(format!("{SCHEDULE_FILE}: unsupported format {header}"));
+    }
+    let mut map: IdMap<(u64, Vec<String>)> = IdMap::default();
+    for (idx, line) in lines.enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let line_no = idx + 2;
+        let mut fields = line.split('\t');
+        let id_hex = fields
+            .next()
+            .ok_or_else(|| format!("{SCHEDULE_FILE}:{line_no}: missing id"))?;
+        let id = WorkId::from_hex(id_hex)
+            .ok_or_else(|| format!("{SCHEDULE_FILE}:{line_no}: bad id {id_hex}"))?;
+        let weight_raw = fields
+            .next()
+            .ok_or_else(|| format!("{SCHEDULE_FILE}:{line_no}: missing weight"))?;
+        let weight = weight_raw
+            .parse::<u64>()
+            .map_err(|_| format!("{SCHEDULE_FILE}:{line_no}: bad weight {weight_raw}"))?;
+        let mut raw_resources = Vec::new();
+        for field in fields {
+            raw_resources.push(unescape_tsv_field(field)?);
+        }
+        map.insert(id, (weight.max(1), normalize_resources(raw_resources)));
+    }
+    Ok(map)
 }
 
 #[cfg(test)]
@@ -3625,6 +3878,105 @@ mod tests {
         reloaded.unlink_dep(a, c, actor).unwrap();
         reloaded.reopen(a, actor).unwrap();
         assert_indexes_consistent(&reloaded);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn weight_and_resources_roundtrip_and_omit_sidecar_when_default() {
+        let dir = std::env::temp_dir().join(format!("claimdag-sched-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut g = WorkGraph::default();
+        let a = id(1);
+        let b = id(2);
+        let actor = id(99);
+
+        // Default nodes do not write schedule.tsv.
+        upsert_ready(&mut g, a, "default node");
+        assert_eq!(g.get(a).unwrap().weight, 1);
+        assert!(g.get(a).unwrap().resources.is_empty());
+        g.save_dir(&dir).unwrap();
+        assert!(!dir.join(SCHEDULE_FILE).exists());
+
+        // Setting custom weight and resources persists to schedule.tsv.
+        g.upsert_with_schedule(
+            b,
+            WorkFields {
+                kind: WorkKind::Task,
+                status: WorkStatus::Ready,
+                role: WorkRole::Implementor,
+                parent: WorkId::ZERO,
+                actor,
+                summary: "weighted scoped node",
+            },
+            Some(5),
+            Some(vec![
+                "path:crates/foo\\bar".to_string(),
+                "lock:db\tprimary".to_string(),
+                "path:crates/foo\\bar".to_string(),
+                "   ".to_string(),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(g.get(b).unwrap().weight, 5);
+        assert_eq!(
+            g.get(b).unwrap().resources,
+            vec!["path:crates/foo\\bar", "lock:db\tprimary"]
+        );
+        g.save_dir(&dir).unwrap();
+        assert!(dir.join(SCHEDULE_FILE).is_file());
+
+        // Plain upsert without schedule args keeps weight and resources intact.
+        g.upsert(
+            b,
+            WorkFields {
+                kind: WorkKind::Unset,
+                status: WorkStatus::Ready,
+                role: WorkRole::Unset,
+                parent: WorkId::ZERO,
+                actor,
+                summary: "updated summary",
+            },
+        )
+        .unwrap();
+        g.save_dir(&dir).unwrap();
+
+        let loaded = WorkGraph::open_dir(&dir).unwrap();
+        let loaded_a = loaded.get(a).unwrap();
+        assert_eq!(loaded_a.weight, 1);
+        assert!(loaded_a.resources.is_empty());
+        let loaded_b = loaded.get(b).unwrap();
+        assert_eq!(loaded_b.summary, "updated summary");
+        assert_eq!(loaded_b.weight, 5);
+        assert_eq!(
+            loaded_b.resources,
+            vec!["path:crates/foo\\bar", "lock:db\tprimary"]
+        );
+
+        // Resetting back to defaults removes schedule.tsv on save.
+        let mut loaded = loaded;
+        loaded.set_weight(b, 1, actor).unwrap();
+        loaded.set_resources(b, Vec::new(), actor).unwrap();
+        loaded.save_dir(&dir).unwrap();
+        assert!(!dir.join(SCHEDULE_FILE).exists());
+
+        // Validation checks.
+        assert!(loaded.set_weight(b, 0, actor).is_err());
+        assert!(loaded
+            .upsert_with_schedule(
+                WorkId::ZERO,
+                WorkFields {
+                    kind: WorkKind::Task,
+                    status: WorkStatus::Ready,
+                    role: WorkRole::Unset,
+                    parent: WorkId::ZERO,
+                    actor,
+                    summary: "bad weight",
+                },
+                Some(0),
+                None,
+            )
+            .is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

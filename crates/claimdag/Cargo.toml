@@ -18,6 +18,7 @@ pkg-fmt = "tgz"
 xxhash-rust.workspace = true
 capnp.workspace = true
 memmap2.workspace = true
+wavesched.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
