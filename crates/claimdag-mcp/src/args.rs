@@ -154,8 +154,28 @@ pub struct UpsertArgs {
     /// `todo`, `ready` or `blocked`. Omit it and the node keeps its status.
     #[serde(default)]
     pub status: Option<String>,
+    /// Estimated work weight / duration for CPM and wave scheduling (default 1).
+    /// Omit to keep an existing node's weight.
+    #[serde(default)]
+    pub weight: Option<u64>,
+    /// Resource scopes touched by this node (e.g. `crates/foo`, `target:gpu`).
+    /// Omit to keep existing resources; pass an empty array to clear.
+    #[serde(default)]
+    pub resources: Option<Vec<String>>,
     /// Who is asking, 32 hex characters.
     pub actor: String,
+}
+
+/// Querying CPM schedule and optional K-worker wave sharding.
+#[derive(Deserialize, JsonSchema, Default)]
+pub struct ScheduleArgs {
+    /// Number of parallel workers for wave sharding and resource-conflict clustering.
+    /// Omit to return the CPM schedule without worker shards.
+    #[serde(default)]
+    pub workers: Option<usize>,
+    /// Fence currently claimed/running nodes' resource scopes into `waits` (default true).
+    #[serde(default)]
+    pub fence_active: Option<bool>,
 }
 
 /// A dependency edge from parent to child.

@@ -1,14 +1,21 @@
 //! Critical Path Method (CPM) schedule analysis, topological wave planning,
-//! work/span parallelism bounds (Brent's theorem), and transitive reduction.
+//! work/span parallelism bounds (Brent's theorem), transitive reduction,
+//! resource-conflict clustering, live-claim fencing, and K-worker LPT sharding.
+//!
+//! Powered by the zero-dependency `wavesched` scheduling engine.
 //!
 //! References:
 //! - Kelley & Walker (1959), Critical-Path Planning and Scheduling
 //! - Brent (1974), The Parallel Evaluation of General Arithmetic Expressions
 //! - Aho, Garey & Ullman (1972), The Transitive Reduction of a Directed Graph
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 
-use crate::graph::{WorkGraph, WorkNode};
+use wavesched::cpm::{analyze, CpmItem, CpmReport};
+use wavesched::scope::ResourceScope;
+use wavesched::{plan_waves, LiveHold, UnscopedPolicy, WaveConfig, WorkItem};
+
+use crate::graph::{WorkGraph, WorkNode, WorkStatus};
 use crate::id::WorkId;
 
 /// CPM schedule metrics for one active (unfinished, unarchived) work node.
@@ -16,9 +23,9 @@ use crate::id::WorkId;
 pub struct NodeSchedule {
     pub id: WorkId,
     pub summary: String,
-    /// Earliest start time (unit-duration hops from roots).
+    /// Earliest start time.
     pub es: u32,
-    /// Earliest finish time (`es + 1`).
+    /// Earliest finish time (`es + weight`).
     pub ef: u32,
     /// Latest start time without delaying the overall makespan.
     pub ls: u32,
@@ -30,16 +37,16 @@ pub struct NodeSchedule {
     pub free_float: u32,
     /// Whether this node sits on a critical path (`total_float == 0`).
     pub critical: bool,
-    /// Topological execution wave index (equals `es`).
+    /// Zero-based topological execution wave index.
     pub wave: u32,
 }
 
 /// Complete CPM schedule report over all active (unfinished, unarchived) nodes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScheduleReport {
-    /// Total active work count (`W`).
+    /// Total active work (`W`, sum of node weights).
     pub total_work: usize,
-    /// Critical path length / span (`D`), in unit steps.
+    /// Critical path length / span (`D`).
     pub makespan: u32,
     /// Average parallelism bound `W / D` (Brent's theorem lower bound on speedup).
     pub work_span_ratio: f64,
@@ -56,6 +63,64 @@ pub struct ScheduleReport {
     pub redundant_edges: Vec<(WorkId, WorkId)>,
 }
 
+/// One packed conflict-free worker shard inside a [`ClaimWave`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimShard {
+    /// Zero-based shard index within the wave.
+    pub index: usize,
+    /// Ordered work node IDs assigned to this worker shard.
+    pub items: Vec<WorkId>,
+    /// Normalized, sorted, deduplicated resource scopes owned by this shard.
+    pub scopes: Vec<String>,
+    /// Sum of work weights across `items`.
+    pub weight: u64,
+    /// Whether this shard contains at least one CPM-critical node.
+    pub critical: bool,
+    /// Whether any node in this shard has no declared resource scopes.
+    pub has_unscoped: bool,
+}
+
+/// One topological wave of conflict-free parallel shards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimWave {
+    /// Zero-based wave index.
+    pub index: usize,
+    /// Conflict-free shards scheduled to execute concurrently in this wave.
+    pub shards: Vec<ClaimShard>,
+    /// Sum of shard weights across this wave.
+    pub total_weight: u64,
+    /// Maximum weight of any single shard in this wave.
+    pub max_shard_weight: u64,
+}
+
+/// One active node fenced out of immediate dispatch by a live claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimWait {
+    /// Blocked work node ID.
+    pub item: WorkId,
+    /// Blocking holder IDs, sorted and deduplicated.
+    pub holders: Vec<WorkId>,
+    /// Colliding resource scopes or blocking dependency IDs, sorted and deduplicated.
+    pub shared: Vec<String>,
+}
+
+/// Complete conflict-clustered, K-worker LPT wave schedule over active nodes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaimWavePlan {
+    /// Effective worker count used for LPT sharding (`workers.max(1)`).
+    pub workers: usize,
+    /// Whether live `Claimed`/`Running` nodes were fenced into `waits`.
+    pub fence_active: bool,
+    /// Ordered execution waves of conflict-free shards.
+    pub waves: Vec<ClaimWave>,
+    /// Nodes waiting on live claims (by resource conflict or dependency).
+    pub waits: Vec<ClaimWait>,
+    /// Free nodes with no declared resource scopes.
+    pub unscoped: Vec<WorkId>,
+    /// CPM schedule report over the scheduled (free) nodes.
+    pub cpm: ScheduleReport,
+}
+
 /// Live lease diagnostic row for one currently claimed or running node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaseStatus {
@@ -70,11 +135,69 @@ pub struct LeaseStatus {
     pub summary: String,
 }
 
+fn sat_u32(v: u64) -> u32 {
+    u32::try_from(v).unwrap_or(u32::MAX)
+}
+
+fn schedule_from_cpm(rep: &CpmReport, summaries: &HashMap<WorkId, String>) -> ScheduleReport {
+    let waves: Vec<Vec<WorkId>> = rep
+        .waves
+        .iter()
+        .map(|wave| wave.iter().filter_map(|s| WorkId::from_hex(s)).collect())
+        .collect();
+    let critical_path: Vec<WorkId> = rep
+        .critical_path
+        .iter()
+        .filter_map(|s| WorkId::from_hex(s))
+        .collect();
+    let redundant_edges: Vec<(WorkId, WorkId)> = rep
+        .redundant_edges
+        .iter()
+        .filter_map(|(u, v)| Some((WorkId::from_hex(u)?, WorkId::from_hex(v)?)))
+        .collect();
+    let mut nodes: Vec<NodeSchedule> = rep
+        .nodes
+        .iter()
+        .filter_map(|n| {
+            let id = WorkId::from_hex(&n.id)?;
+            Some(NodeSchedule {
+                id,
+                summary: summaries.get(&id).cloned().unwrap_or_default(),
+                es: sat_u32(n.es),
+                ef: sat_u32(n.ef),
+                ls: sat_u32(n.ls),
+                lf: sat_u32(n.lf),
+                total_float: sat_u32(n.total_float),
+                free_float: sat_u32(n.free_float),
+                critical: n.critical,
+                wave: sat_u32(n.wave as u64),
+            })
+        })
+        .collect();
+    nodes.sort_by(|a, b| {
+        a.wave
+            .cmp(&b.wave)
+            .then_with(|| a.total_float.cmp(&b.total_float))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    ScheduleReport {
+        total_work: usize::try_from(rep.total_work).unwrap_or(usize::MAX),
+        makespan: sat_u32(rep.makespan),
+        work_span_ratio: rep.work_span_ratio,
+        max_parallelism: rep.max_parallelism,
+        waves,
+        critical_path,
+        nodes,
+        redundant_edges,
+    }
+}
+
 impl WorkGraph {
     /// Compute full CPM schedule (`ES`, `EF`, `LS`, `LF`, total float, free
     /// float, critical path, topological waves, Brent `W/D` ratio, and
     /// Aho-Garey-Ullman transitive reduction redundant edges) over all active
-    /// (non-terminal, non-archived) nodes.
+    /// (non-terminal, non-archived) nodes using each node's `weight.max(1)`.
     #[must_use]
     pub fn schedule_report(&self) -> ScheduleReport {
         let mut active: Vec<&WorkNode> = self
@@ -84,8 +207,7 @@ impl WorkGraph {
             .collect();
         active.sort_by_key(|n| n.id);
 
-        let n = active.len();
-        if n == 0 {
+        if active.is_empty() {
             return ScheduleReport {
                 total_work: 0,
                 makespan: 0,
@@ -98,173 +220,136 @@ impl WorkGraph {
             };
         }
 
-        let mut idx_of: HashMap<WorkId, usize> = HashMap::with_capacity(n);
-        for (i, node) in active.iter().enumerate() {
-            idx_of.insert(node.id, i);
+        let mut summaries = HashMap::with_capacity(active.len());
+        let mut items = Vec::with_capacity(active.len());
+        for node in active {
+            summaries.insert(node.id, node.summary.clone());
+            items.push(CpmItem {
+                id: node.id.to_hex(),
+                weight: node.weight.max(1),
+                deps: node.blocking().map(WorkId::to_hex).collect(),
+            });
         }
 
-        // Build active-only DAG adjacency (parent -> child) and predecessors.
-        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
-        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
-        let mut indeg: Vec<usize> = vec![0; n];
-        for (child_idx, node) in active.iter().enumerate() {
-            let mut seen_p: BTreeSet<usize> = BTreeSet::new();
-            for dep in node.blocking() {
-                if let Some(&p_idx) = idx_of.get(&dep) {
-                    if p_idx != child_idx && seen_p.insert(p_idx) {
-                        succs[p_idx].push(child_idx);
-                        preds[child_idx].push(p_idx);
-                        indeg[child_idx] += 1;
-                    }
-                }
+        let rep = analyze(&items);
+        schedule_from_cpm(&rep, &summaries)
+    }
+
+    /// Compute a conflict-clustered, K-worker LPT wave schedule over active
+    /// (non-terminal, non-archived) nodes via `wavesched::plan_waves`.
+    ///
+    /// When `fence_active` is `true`, currently `Claimed` and `Running` nodes
+    /// are treated as live resource holds so conflicting or dependent active
+    /// nodes are fenced into [`ClaimWavePlan::waits`].
+    #[must_use]
+    pub fn wave_plan(&self, workers: usize, fence_active: bool) -> ClaimWavePlan {
+        let workers = workers.max(1);
+        let mut active: Vec<&WorkNode> = self
+            .list()
+            .into_iter()
+            .filter(|n| !n.archived && !n.status.is_terminal())
+            .collect();
+        active.sort_by_key(|n| n.id);
+
+        let mut summaries = HashMap::with_capacity(active.len());
+        let mut items = Vec::with_capacity(active.len());
+        let mut holds = Vec::new();
+
+        for node in active {
+            summaries.insert(node.id, node.summary.clone());
+            let scopes: Vec<ResourceScope> = node
+                .resources
+                .iter()
+                .map(|r| ResourceScope::parse(r))
+                .collect();
+            let held = matches!(node.status, WorkStatus::Claimed | WorkStatus::Running);
+            if fence_active && held {
+                holds.push(LiveHold {
+                    id: node.id.to_hex(),
+                    holder: node.assignee.to_hex(),
+                    scopes,
+                });
+                continue;
             }
-        }
-        for list in &mut succs {
-            list.sort_unstable();
-        }
-        for list in &mut preds {
-            list.sort_unstable();
-        }
-
-        // Kahn topological sort.
-        let mut queue: VecDeque<usize> = VecDeque::new();
-        for (i, &deg) in indeg.iter().enumerate() {
-            if deg == 0 {
-                queue.push_back(i);
-            }
-        }
-        let mut topo: Vec<usize> = Vec::with_capacity(n);
-        while let Some(u) = queue.pop_front() {
-            topo.push(u);
-            for &v in &succs[u] {
-                indeg[v] = indeg[v].saturating_sub(1);
-                if indeg[v] == 0 {
-                    queue.push_back(v);
-                }
-            }
-        }
-        // Defensive fallback if a corrupt file contained a cycle.
-        if topo.len() < n {
-            let in_topo: HashSet<usize> = topo.iter().copied().collect();
-            for i in 0..n {
-                if !in_topo.contains(&i) {
-                    topo.push(i);
-                }
-            }
+            items.push(WorkItem {
+                id: node.id.to_hex(),
+                title: node.summary.clone(),
+                project: None,
+                parent: None,
+                priority: 0,
+                weight: node.weight.max(1),
+                deps: node.blocking().map(WorkId::to_hex).collect(),
+                scopes,
+                inferred_scopes: false,
+            });
         }
 
-        // Forward pass: ES and EF (unit duration = 1 per active node).
-        let mut es = vec![0u32; n];
-        let mut ef = vec![1u32; n];
-        for &u in &topo {
-            let start = preds[u].iter().map(|&p| ef[p]).max().unwrap_or(0);
-            es[u] = start;
-            ef[u] = start.saturating_add(1);
-        }
-        let makespan = ef.iter().copied().max().unwrap_or(0);
+        let config = WaveConfig {
+            workers,
+            group_subtrees: false,
+            unscoped: UnscopedPolicy::Warn,
+        };
+        let plan = plan_waves(&items, &holds, &config);
 
-        // Backward pass: LF and LS.
-        let mut lf = vec![makespan; n];
-        let mut ls = vec![makespan.saturating_sub(1); n];
-        for &u in topo.iter().rev() {
-            let finish = succs[u].iter().map(|&v| ls[v]).min().unwrap_or(makespan);
-            lf[u] = finish;
-            ls[u] = finish.saturating_sub(1);
-        }
-
-        // Waves and max parallelism.
-        let wave_count = makespan as usize;
-        let mut waves: Vec<Vec<WorkId>> = vec![Vec::new(); wave_count];
-        for (i, node) in active.iter().enumerate() {
-            let w = (es[i] as usize).min(wave_count.saturating_sub(1));
-            waves[w].push(node.id);
-        }
-        let max_parallelism = waves.iter().map(Vec::len).max().unwrap_or(0);
-
-        // Reconstruct one deterministic critical path from a critical root to a critical sink.
-        let mut critical_path = Vec::new();
-        if let Some(mut cur) = (0..n).find(|&i| es[i] == 0 && ls[i] == 0) {
-            let mut visited_cp = HashSet::new();
-            while visited_cp.insert(cur) {
-                critical_path.push(active[cur].id);
-                let next = succs[cur]
-                    .iter()
-                    .copied()
-                    .find(|&v| ls[v] == es[v] && es[v] == ef[cur]);
-                match next {
-                    Some(v) => cur = v,
-                    None => break,
-                }
-            }
-        }
-
-        // Transitive reduction: an edge (u -> v) is redundant iff v is reachable
-        // from u via some intermediate w != v (path length >= 2).
-        let mut reachable: Vec<HashSet<usize>> = vec![HashSet::new(); n];
-        for &u in topo.iter().rev() {
-            let mut set = HashSet::new();
-            for &v in &succs[u] {
-                set.insert(v);
-                set.extend(reachable[v].iter().copied());
-            }
-            reachable[u] = set;
-        }
-        let mut redundant_edges = Vec::new();
-        for u in 0..n {
-            for &v in &succs[u] {
-                let indirect = succs[u]
-                    .iter()
-                    .any(|&w| w != v && reachable[w].contains(&v));
-                if indirect {
-                    redundant_edges.push((active[u].id, active[v].id));
-                }
-            }
-        }
-
-        let mut nodes: Vec<NodeSchedule> = (0..n)
-            .map(|i| {
-                let total_float = ls[i].saturating_sub(es[i]);
-                let free_float = succs[i]
-                    .iter()
-                    .map(|&v| es[v].saturating_sub(ef[i]))
-                    .min()
-                    .unwrap_or_else(|| makespan.saturating_sub(ef[i]));
-                NodeSchedule {
-                    id: active[i].id,
-                    summary: active[i].summary.clone(),
-                    es: es[i],
-                    ef: ef[i],
-                    ls: ls[i],
-                    lf: lf[i],
-                    total_float,
-                    free_float,
-                    critical: total_float == 0,
-                    wave: es[i],
-                }
+        let waves: Vec<ClaimWave> = plan
+            .waves
+            .into_iter()
+            .map(|w| ClaimWave {
+                index: w.index,
+                shards: w
+                    .shards
+                    .into_iter()
+                    .map(|s| ClaimShard {
+                        index: s.index,
+                        items: s
+                            .items
+                            .iter()
+                            .filter_map(|id| WorkId::from_hex(id))
+                            .collect(),
+                        scopes: s.scopes,
+                        weight: s.weight,
+                        critical: s.critical,
+                        has_unscoped: s.has_unscoped,
+                    })
+                    .collect(),
+                total_weight: w.total_weight,
+                max_shard_weight: w.max_shard_weight,
             })
             .collect();
-        nodes.sort_by(|a, b| {
-            a.wave
-                .cmp(&b.wave)
-                .then_with(|| a.total_float.cmp(&b.total_float))
-                .then_with(|| a.id.cmp(&b.id))
-        });
 
-        let work_span_ratio = if makespan > 0 {
-            n as f64 / f64::from(makespan)
-        } else {
-            0.0
-        };
+        let waits: Vec<ClaimWait> = plan
+            .waits
+            .into_iter()
+            .filter_map(|w| {
+                let item = WorkId::from_hex(&w.item)?;
+                let holders: Vec<WorkId> = w
+                    .holders
+                    .iter()
+                    .filter_map(|h| WorkId::from_hex(h))
+                    .collect();
+                Some(ClaimWait {
+                    item,
+                    holders,
+                    shared: w.shared,
+                })
+            })
+            .collect();
 
-        ScheduleReport {
-            total_work: n,
-            makespan,
-            work_span_ratio,
-            max_parallelism,
+        let unscoped: Vec<WorkId> = plan
+            .unscoped
+            .iter()
+            .filter_map(|id| WorkId::from_hex(id))
+            .collect();
+
+        let cpm = schedule_from_cpm(&plan.cpm, &summaries);
+
+        ClaimWavePlan {
+            workers,
+            fence_active,
             waves,
-            critical_path,
-            nodes,
-            redundant_edges,
+            waits,
+            unscoped,
+            cpm,
         }
     }
 }
@@ -272,7 +357,7 @@ impl WorkGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graph::{WorkFields, WorkKind, WorkRole, WorkStatus};
+    use crate::graph::{WorkFields, WorkKind, WorkRole};
 
     fn mk(g: &mut WorkGraph, summary: &str) -> WorkId {
         g.upsert(
@@ -289,11 +374,28 @@ mod tests {
         .unwrap()
     }
 
+    fn mk_sched(g: &mut WorkGraph, summary: &str, weight: u64, resources: &[&str]) -> WorkId {
+        g.upsert_with_schedule(
+            WorkId::ZERO,
+            WorkFields {
+                kind: WorkKind::Task,
+                status: WorkStatus::Todo,
+                role: WorkRole::Unset,
+                parent: WorkId::ZERO,
+                actor: WorkId::ZERO,
+                summary,
+            },
+            Some(weight),
+            Some(resources.iter().map(|r| (*r).to_string()).collect()),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn cpm_computes_exact_floats_waves_critical_path_and_redundant_edges() {
         let mut g = WorkGraph::default();
         // Critical chain: a -> b -> c (span 3)
-        // Side branch: a -> d -> c? No, d has no successors (float 2), plus redundant edge a -> c.
+        // Side branch: a -> d (float 1), plus redundant edge a -> c.
         let a = mk(&mut g, "a");
         let b = mk(&mut g, "b");
         let c = mk(&mut g, "c");
@@ -319,5 +421,106 @@ mod tests {
         assert_eq!(d_sched.total_float, 1);
         assert_eq!(d_sched.free_float, 1);
         assert!(!d_sched.critical);
+    }
+
+    #[test]
+    fn weighted_cpm_computes_duration_span_and_floats() {
+        let mut g = WorkGraph::default();
+        let a = mk_sched(&mut g, "a", 10, &[]);
+        let b = mk_sched(&mut g, "b", 2, &[]);
+        let c = mk_sched(&mut g, "c", 1, &[]);
+        let d = mk_sched(&mut g, "d", 3, &[]);
+        let e = mk_sched(&mut g, "e", 1, &[]);
+        g.link_dep(a, b, WorkId::ZERO).unwrap();
+        g.link_dep(c, d, WorkId::ZERO).unwrap();
+        g.link_dep(b, e, WorkId::ZERO).unwrap();
+        g.link_dep(d, e, WorkId::ZERO).unwrap();
+
+        let rep = g.schedule_report();
+        assert_eq!(rep.total_work, 17);
+        assert_eq!(rep.makespan, 13);
+        assert!((rep.work_span_ratio - (17.0 / 13.0)).abs() < 1e-12);
+        assert_eq!(rep.critical_path, vec![a, b, e]);
+
+        let d_sched = rep.nodes.iter().find(|n| n.id == d).unwrap();
+        assert_eq!(d_sched.es, 1);
+        assert_eq!(d_sched.ef, 4);
+        assert_eq!(d_sched.ls, 9);
+        assert_eq!(d_sched.lf, 12);
+        assert_eq!(d_sched.total_float, 8);
+        assert_eq!(d_sched.free_float, 8);
+        assert!(!d_sched.critical);
+        assert_eq!(d_sched.wave, 1);
+    }
+
+    #[test]
+    fn wave_plan_clusters_conflicts_fences_live_claims_and_lpt_shards() {
+        let mut g = WorkGraph::default();
+        let held = mk_sched(&mut g, "held", 4, &["crates/core/src/**"]);
+        let blocked_res = mk_sched(&mut g, "blocked-res", 2, &["crates/core/src/lib.rs"]);
+        let blocked_dep = mk_sched(&mut g, "blocked-dep", 3, &["crates/downstream/src/a.rs"]);
+        let shared_a = mk_sched(&mut g, "shared-a", 5, &["crates/cli/src/main.rs"]);
+        let shared_b = mk_sched(&mut g, "shared-b", 4, &["crates/cli/src/**"]);
+        let indep_heavy = mk_sched(&mut g, "indep-heavy", 8, &["crates/mcp/src/server.rs"]);
+        let indep_light = mk_sched(&mut g, "indep-light", 2, &["crates/tui/src/view.rs"]);
+        let unscoped = mk_sched(&mut g, "unscoped", 1, &[]);
+
+        g.link_dep(held, blocked_dep, WorkId::ZERO).unwrap();
+
+        let seat = WorkId { hi: 7, lo: 7 };
+        g.claim(held, seat, None).unwrap();
+
+        // With live-claim fencing enabled, blocked_res (resource conflict) and
+        // blocked_dep (dependency on held) wait on `seat`.
+        let fenced = g.wave_plan(2, true);
+        assert_eq!(fenced.workers, 2);
+        assert!(fenced.fence_active);
+        assert_eq!(fenced.unscoped, vec![unscoped]);
+
+        let wait_ids: Vec<WorkId> = fenced.waits.iter().map(|w| w.item).collect();
+        assert_eq!(wait_ids.len(), 2, "{:?}", fenced.waits);
+        assert!(wait_ids.contains(&blocked_res));
+        assert!(wait_ids.contains(&blocked_dep));
+        for wait in &fenced.waits {
+            assert_eq!(wait.holders, vec![seat]);
+            assert!(!wait.shared.is_empty());
+        }
+
+        // Remaining free items in wave 0: {shared_a + shared_b = weight 9},
+        // {indep_heavy = 8}, {indep_light = 2}, {unscoped = 1}.
+        // LPT onto 2 workers packs {shared_a, shared_b} + {unscoped} = 10 and
+        // {indep_heavy} + {indep_light} = 10, keeping shared_a and shared_b in
+        // the same shard.
+        assert_eq!(fenced.waves.len(), 1);
+        let wave0 = &fenced.waves[0];
+        assert_eq!(wave0.shards.len(), 2);
+        assert_eq!(wave0.total_weight, 20);
+        assert_eq!(wave0.max_shard_weight, 10);
+        assert!(wave0
+            .shards
+            .iter()
+            .any(|s| s.items.contains(&shared_a) && s.items.contains(&shared_b)));
+        assert!(wave0
+            .shards
+            .iter()
+            .any(|s| s.items.contains(&indep_heavy) && s.items.contains(&indep_light)));
+        assert!(!wave0
+            .shards
+            .iter()
+            .any(|s| s.items.contains(&blocked_res) || s.items.contains(&blocked_dep)));
+
+        // Disabling live-claim fencing schedules everything with no waits.
+        let unfenced = g.wave_plan(3, false);
+        assert!(!unfenced.fence_active);
+        assert!(unfenced.waits.is_empty());
+        assert_eq!(unfenced.waves.len(), 2); // blocked_dep sits in wave 1 behind held
+        assert!(unfenced.waves[0]
+            .shards
+            .iter()
+            .any(|s| s.items.contains(&held) && s.items.contains(&blocked_res)));
+        assert!(unfenced.waves[1]
+            .shards
+            .iter()
+            .any(|s| s.items.contains(&blocked_dep)));
     }
 }

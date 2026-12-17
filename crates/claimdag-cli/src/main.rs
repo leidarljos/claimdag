@@ -55,6 +55,7 @@ enum Cmd {
         capnp: bool,
     },
     /// Create or update a node. Omit --id to mint.
+    #[command(visible_alias = "add")]
     Upsert {
         /// 32-hex node id. Omit to mint a new node.
         #[arg(long)]
@@ -77,6 +78,12 @@ enum Cmd {
         /// Caller actor id (32 hex).
         #[arg(long, default_value = "00000000000000000000000000000000")]
         actor: String,
+        /// Estimated work weight / duration for CPM and wave scheduling (default 1).
+        #[arg(long)]
+        weight: Option<u64>,
+        /// Resource scope touched by this node (repeatable, e.g. crates/foo, target:gpu).
+        #[arg(long = "resource", value_name = "SCOPE")]
+        resources: Option<Vec<String>>,
     },
     /// Compare-and-swap claim. Omit --gen to ignore generation.
     Claim {
@@ -165,8 +172,14 @@ enum Cmd {
         #[arg(long)]
         gen: u64,
     },
-    /// CPM schedule analysis: ES/EF/LS/LF, total/free float, waves, Brent W/D, critical path, redundant edges.
+    /// CPM schedule analysis: ES/EF/LS/LF, total/free float, waves, Brent W/D, critical path, redundant edges, and optional K-worker wave sharding.
     Schedule {
+        /// Plan K-worker conflict-clustered waves with LPT sharding.
+        #[arg(long)]
+        workers: Option<usize>,
+        /// Disable live-claim resource fencing when planning worker waves.
+        #[arg(long)]
+        no_fence_active: bool,
         /// Machine JSON output.
         #[arg(long)]
         json: bool,
@@ -488,6 +501,12 @@ fn print_get(n: &WorkNode) {
         summary
     );
     println!("deps  {deps}");
+    if n.weight != 1 {
+        println!("weight  {}", n.weight);
+    }
+    if !n.resources.is_empty() {
+        println!("resources  {}", n.resources.join(" "));
+    }
 }
 
 /// The answer to a complete or release of a node the graph dropped after it
@@ -664,6 +683,8 @@ fn run() -> Result<(), String> {
             parent,
             summary,
             actor,
+            weight,
+            resources,
         } => {
             let wid = match id {
                 Some(s) => parse_id(&s, &g)?,
@@ -688,7 +709,7 @@ fn run() -> Result<(), String> {
             let role = parse_role(&role)?;
             let parent = parse_id(&parent, &g)?;
             let actor = parse_id(&actor, &g)?;
-            let out = g.upsert(
+            let out = g.upsert_with_schedule(
                 wid,
                 WorkFields {
                     kind,
@@ -698,6 +719,8 @@ fn run() -> Result<(), String> {
                     actor,
                     summary: &summary,
                 },
+                weight,
+                resources,
             )?;
             g.save_dir(&dir)?;
             println!("{}", out.to_hex());
@@ -800,10 +823,15 @@ fn run() -> Result<(), String> {
             g.save_dir(&dir)?;
             println!("gen={cas}");
         }
-        Cmd::Schedule { json } => {
+        Cmd::Schedule {
+            workers,
+            no_fence_active,
+            json,
+        } => {
             let rep = g.schedule_report();
+            let wave_plan = workers.map(|k| g.wave_plan(k, !no_fence_active));
             if json {
-                let payload = serde_json::json!({
+                let mut payload = serde_json::json!({
                     "total_work": rep.total_work,
                     "makespan": rep.makespan,
                     "work_span_ratio": rep.work_span_ratio,
@@ -824,6 +852,34 @@ fn run() -> Result<(), String> {
                         "wave": n.wave,
                     })).collect::<Vec<_>>(),
                 });
+                if let Some(plan) = wave_plan {
+                    let wp = serde_json::json!({
+                        "workers": plan.workers,
+                        "fence_active": plan.fence_active,
+                        "unscoped": plan.unscoped.iter().map(|id| id.to_hex()).collect::<Vec<_>>(),
+                        "waves": plan.waves.iter().map(|w| serde_json::json!({
+                            "index": w.index,
+                            "total_weight": w.total_weight,
+                            "max_shard_weight": w.max_shard_weight,
+                            "shards": w.shards.iter().map(|s| serde_json::json!({
+                                "index": s.index,
+                                "items": s.items.iter().map(|id| id.to_hex()).collect::<Vec<_>>(),
+                                "scopes": s.scopes,
+                                "weight": s.weight,
+                                "critical": s.critical,
+                                "has_unscoped": s.has_unscoped,
+                            })).collect::<Vec<_>>(),
+                        })).collect::<Vec<_>>(),
+                        "waits": plan.waits.iter().map(|w| serde_json::json!({
+                            "item": w.item.to_hex(),
+                            "holders": w.holders.iter().map(|id| id.to_hex()).collect::<Vec<_>>(),
+                            "shared": w.shared,
+                        })).collect::<Vec<_>>(),
+                    });
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("wave_plan".to_string(), wp);
+                    }
+                }
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
@@ -863,6 +919,52 @@ fn run() -> Result<(), String> {
                 }
                 for (u, v) in &rep.redundant_edges {
                     println!("redundant  {} -> {}", u.to_hex(), v.to_hex());
+                }
+                if let Some(plan) = wave_plan {
+                    println!(
+                        "wave_plan  workers={} fence_active={} waves={} waits={} unscoped={}",
+                        plan.workers,
+                        plan.fence_active,
+                        plan.waves.len(),
+                        plan.waits.len(),
+                        plan.unscoped.len()
+                    );
+                    for w in &plan.waves {
+                        println!(
+                            "wave={}  shards={} total_weight={} max_shard_weight={}",
+                            w.index,
+                            w.shards.len(),
+                            w.total_weight,
+                            w.max_shard_weight
+                        );
+                        for s in &w.shards {
+                            let tag = if s.critical { "CRIT" } else { "    " };
+                            let ids: Vec<String> = s.items.iter().map(|id| id.to_hex()).collect();
+                            let scopes = if s.scopes.is_empty() {
+                                "-".to_string()
+                            } else {
+                                s.scopes.join(",")
+                            };
+                            println!(
+                                "  shard={}  {}  weight={}  items=[{}]  scopes=[{}]",
+                                s.index,
+                                tag,
+                                s.weight,
+                                ids.join(" "),
+                                scopes
+                            );
+                        }
+                    }
+                    for wait in &plan.waits {
+                        let holders: Vec<String> =
+                            wait.holders.iter().map(|id| id.to_hex()).collect();
+                        println!(
+                            "wait  {}  holders=[{}]  shared=[{}]",
+                            wait.item.to_hex(),
+                            holders.join(" "),
+                            wait.shared.join(",")
+                        );
+                    }
                 }
             }
         }
