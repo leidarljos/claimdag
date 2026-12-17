@@ -25,6 +25,77 @@ The host process is the sole mutator. Snapshot is unpacked Cap'n =work.bin= (mma
 
 Each name is what a downstream crate writes after =claimdag::=.
 
+** ClaimShard
+
+#+begin_src rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimShard
+#+end_src
+
+One packed conflict-free worker shard inside a =ClaimWave=.
+
+
+Fields:
+
+- =pub index: usize=: Zero-based shard index within the wave.
+- =pub items: Vec<WorkId>=: Ordered work node IDs assigned to this worker shard.
+- =pub scopes: Vec<String>=: Normalized, sorted, deduplicated resource scopes owned by this shard.
+- =pub weight: u64=: Sum of work weights across =items=.
+- =pub critical: bool=: Whether this shard contains at least one CPM-critical node.
+- =pub has_unscoped: bool=: Whether any node in this shard has no declared resource scopes.
+
+** ClaimWait
+
+#+begin_src rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimWait
+#+end_src
+
+One active node fenced out of immediate dispatch by a live claim.
+
+
+Fields:
+
+- =pub item: WorkId=: Blocked work node ID.
+- =pub holders: Vec<WorkId>=: Blocking holder IDs, sorted and deduplicated.
+- =pub shared: Vec<String>=: Colliding resource scopes or blocking dependency IDs, sorted and deduplicated.
+
+** ClaimWave
+
+#+begin_src rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimWave
+#+end_src
+
+One topological wave of conflict-free parallel shards.
+
+
+Fields:
+
+- =pub index: usize=: Zero-based wave index.
+- =pub shards: Vec<ClaimShard>=: Conflict-free shards scheduled to execute concurrently in this wave.
+- =pub total_weight: u64=: Sum of shard weights across this wave.
+- =pub max_shard_weight: u64=: Maximum weight of any single shard in this wave.
+
+** ClaimWavePlan
+
+#+begin_src rust
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaimWavePlan
+#+end_src
+
+Complete conflict-clustered, K-worker LPT wave schedule over active nodes.
+
+
+Fields:
+
+- =pub workers: usize=: Effective worker count used for LPT sharding (=workers.max(1)=).
+- =pub fence_active: bool=: Whether live =Claimed=/=Running= nodes were fenced into =waits=.
+- =pub waves: Vec<ClaimWave>=: Ordered execution waves of conflict-free shards.
+- =pub waits: Vec<ClaimWait>=: Nodes waiting on live claims (by resource conflict or dependency).
+- =pub unscoped: Vec<WorkId>=: Free nodes with no declared resource scopes.
+- =pub cpm: ScheduleReport=: CPM schedule report over the scheduled (free) nodes.
+
 ** LeaseStatus
 
 #+begin_src rust
@@ -61,14 +132,14 @@ Fields:
 
 - =pub id: WorkId=
 - =pub summary: String=
-- =pub es: u32=: Earliest start time (unit-duration hops from roots).
-- =pub ef: u32=: Earliest finish time (=es + 1=).
+- =pub es: u32=: Earliest start time.
+- =pub ef: u32=: Earliest finish time (=es + weight=).
 - =pub ls: u32=: Latest start time without delaying the overall makespan.
 - =pub lf: u32=: Latest finish time without delaying the overall makespan.
 - =pub total_float: u32=: Total float (=ls - es=): maximum delay before slipping the makespan.
 - =pub free_float: u32=: Free float: maximum delay before slipping any immediate successor's =es=.
 - =pub critical: bool=: Whether this node sits on a critical path (~total_float == 0~).
-- =pub wave: u32=: Topological execution wave index (equals =es=).
+- =pub wave: u32=: Zero-based topological execution wave index.
 
 ** ScheduleReport
 
@@ -82,8 +153,8 @@ Complete CPM schedule report over all active (unfinished, unarchived) nodes.
 
 Fields:
 
-- =pub total_work: usize=: Total active work count (=W=).
-- =pub makespan: u32=: Critical path length / span (=D=), in unit steps.
+- =pub total_work: usize=: Total active work (=W=, sum of node weights).
+- =pub makespan: u32=: Critical path length / span (=D=).
 - =pub work_span_ratio: f64=: Average parallelism bound =W / D= (Brent's theorem lower bound on speedup).
 - =pub max_parallelism: usize=: Maximum concurrent width across all topological waves.
 - =pub waves: Vec<Vec<WorkId>>=: Topological execution waves (=waves[w]= holds node IDs starting at wave =w=).
@@ -215,7 +286,19 @@ pub struct WorkGraph
 pub fn schedule_report(&self) -> ScheduleReport
 #+end_src
 
-Compute full CPM schedule (=ES=, =EF=, =LS=, =LF=, total float, free float, critical path, topological waves, Brent =W/D= ratio, and Aho-Garey-Ullman transitive reduction redundant edges) over all active (non-terminal, non-archived) nodes.
+Compute full CPM schedule (=ES=, =EF=, =LS=, =LF=, total float, free float, critical path, topological waves, Brent =W/D= ratio, and Aho-Garey-Ullman transitive reduction redundant edges) over all active (non-terminal, non-archived) nodes using each node's =weight.max(1)=.
+
+
+*** WorkGraph::wave_plan
+
+#+begin_src rust
+#[must_use]
+pub fn wave_plan(&self, workers: usize, fence_active: bool) -> ClaimWavePlan
+#+end_src
+
+Compute a conflict-clustered, K-worker LPT wave schedule over active (non-terminal, non-archived) nodes via =wavesched::plan_waves=.
+
+When =fence_active= is =true=, currently =Claimed= and =Running= nodes are treated as live resource holds so conflicting or dependent active nodes are fenced into =ClaimWavePlan::waits=.
 
 
 *** WorkGraph::now
@@ -281,6 +364,44 @@ pub fn upsert(&mut self, mut id: WorkId, fields: WorkFields<'_>) -> Result<WorkI
 #+end_src
 
 What an upsert is asserting about a node.
+
+
+*** WorkGraph::upsert_with_schedule
+
+#+begin_src rust
+pub fn upsert_with_schedule(
+        &mut self,
+        id: WorkId,
+        fields: WorkFields<'_>,
+        weight: Option<u64>,
+        resources: Option<Vec<String>>,
+    ) -> Result<WorkId, String>
+#+end_src
+
+Create or update a node, optionally setting scheduling =weight= (>= 1) and/or =resources= scopes. Passing =None= leaves an existing node's stored value unchanged (and uses defaults ~weight = 1~, ~resources = []~ for a new node).
+
+
+*** WorkGraph::set_weight
+
+#+begin_src rust
+pub fn set_weight(&mut self, id: WorkId, weight: u64, actor: WorkId) -> Result<(), String>
+#+end_src
+
+Set the work weight / duration estimate for a non-terminal node. Weight must be at least 1.
+
+
+*** WorkGraph::set_resources
+
+#+begin_src rust
+pub fn set_resources(
+        &mut self,
+        id: WorkId,
+        resources: Vec<String>,
+        actor: WorkId,
+    ) -> Result<(), String>
+#+end_src
+
+Replace the resource scopes declared on a non-terminal node.
 
 
 *** WorkGraph::link_dep
@@ -633,7 +754,7 @@ The graph in a directory, empty when there is none or it cannot be read. A write
 pub fn save_dir(&self, dir: &Path) -> Result<(), String>
 #+end_src
 
-Atomic replace of =$dir/work.bin= (unpacked Cap'n), then the nodes prune dropped onto =pruned.log=.
+Atomic replace of =$dir/work.bin= (unpacked Cap'n), optional =$dir/schedule.tsv= for non-default scheduling fields, then the nodes prune dropped onto =pruned.log=.
 
 
 ** WorkKind
@@ -706,6 +827,8 @@ Fields:
 - =pub finished_unix: u64=
 - =pub summary: String=: Sole open-content field (writer-owned length).
 - =pub archived: bool=: Soft hide. Only legal on a terminal node.
+- =pub weight: u64=: Estimated work weight / duration for weighted CPM and wave scheduling (default 1).
+- =pub resources: Vec<String>=: Resource scopes touched by this node (e.g. =crates/foo=, =target:gpu=).
 
 *** WorkNode::kind_at
 
@@ -801,6 +924,15 @@ pub const CYCLE_EXIT: i32 = 3
 #+end_src
 
 Process status for =Fault::Cycle=. 1 is every other refusal, 2 is arguments the command line could not read.
+
+
+** SCHEDULE_FILE
+
+#+begin_src rust
+pub const SCHEDULE_FILE: &str = "schedule.tsv"
+#+end_src
+
+Sidecar metadata file beside =work.bin= storing non-default scheduling fields (=weight= and =resources=). Omitted when every node uses the defaults (~weight == 1~ and empty =resources=), keeping =work.bin= byte-identical to earlier releases.
 
 
 ** SNAP_FILE

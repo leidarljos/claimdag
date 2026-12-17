@@ -50,14 +50,14 @@ Usage: claimdag [OPTIONS] <COMMAND>
 Commands:
   list        List nodes, newest first. Default is live work only
   get         Print one node by 32-hex id
-  upsert      Create or update a node. Omit --id to mint
+  upsert      Create or update a node. Omit --id to mint [alias: add]
   claim       Compare-and-swap claim. Omit --gen to ignore generation
   ready       View ready nodes that can be taken now: unblocked and unfinished
   claim-next  Atomically claim the best available ready node with load-balanced selection
   complete    Mark a node terminal (done, failed, or cancelled). Pass the --gen returned by claim to be refused if the lease was reclaimed while the work was in flight. Omitting it finishes the node whatever happened to the claim, which is the only way to speak for a node nobody holds. --actor names who is finishing it. With none, the call still finishes the node. It records a warning on stderr and in warn.log. The warning is allow, warn, and no-actor, separated by tabs. An actor who is not the holder is recorded the same way, with not-assignee. The call still finishes the node. --force finishes it for nobody and appends a line to forced.log instead of that warning
   renew       Say the holder is still working, moving the lease without changing hands
   heartbeat   Strict Kleppmann-fenced lease heartbeat (requires matching --actor and --gen)
-  schedule    CPM schedule analysis: ES/EF/LS/LF, total/free float, waves, Brent W/D, critical path, redundant edges
+  schedule    CPM schedule analysis: ES/EF/LS/LF, total/free float, waves, Brent W/D, critical path, redundant edges, and optional K-worker wave sharding
   leases      Live lease diagnostics for all claimed/running nodes with TTL remaining and stale status
   release     Hand one claim back on purpose: ready again, assignee cleared, generation moved. The way off a claim before the work is terminal. A holder that stops without this stays busy until the lease runs out and cannot claim anything else meanwhile. --actor names the holder. With none, the call still hands the claim back. It records a warning on stderr and in warn.log. The warning is allow, warn, and no-actor, separated by tabs. An actor who is not the holder is recorded the same way, with not-assignee. The call still hands the claim back. --force hands the claim back whoever holds it and appends a line to forced.log instead of that warning
   reopen      Bring a finished node back to ready, generation moved, so the same work can be taken again
@@ -114,6 +114,8 @@ Options:
       --parent <PARENT>    Parent work id (32 hex). Zero means unset [default: 00000000000000000000000000000000]
       --summary <SUMMARY>  Short text summary for the node [default: ""]
       --actor <ACTOR>      Caller actor id (32 hex) [default: 00000000000000000000000000000000]
+      --weight <WEIGHT>    Estimated work weight / duration for CPM and wave scheduling (default 1)
+      --resource <SCOPE>   Resource scope touched by this node (repeatable, e.g. crates/foo, target:gpu)
   -h, --help               Print help
 
 $ claimdag claim --help
@@ -197,13 +199,15 @@ Options:
   -h, --help           Print help
 
 $ claimdag schedule --help
-CPM schedule analysis: ES/EF/LS/LF, total/free float, waves, Brent W/D, critical path, redundant edges
+CPM schedule analysis: ES/EF/LS/LF, total/free float, waves, Brent W/D, critical path, redundant edges, and optional K-worker wave sharding
 
 Usage: claimdag schedule [OPTIONS]
 
 Options:
-      --json  Machine JSON output
-  -h, --help  Print help
+      --workers <WORKERS>  Plan K-worker conflict-clustered waves with LPT sharding
+      --no-fence-active    Disable live-claim resource fencing when planning worker waves
+      --json               Machine JSON output
+  -h, --help               Print help
 
 $ claimdag leases --help
 Live lease diagnostics for all claimed/running nodes with TTL remaining and stale status

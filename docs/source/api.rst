@@ -22,6 +22,77 @@ Re-exports
 
 Each name is what a downstream crate writes after ``claimdag::``.
 
+ClaimShard
+----------
+
+.. code:: rust
+
+   #[derive(Debug, Clone, PartialEq, Eq)]
+   pub struct ClaimShard
+
+One packed conflict-free worker shard inside a ``ClaimWave``.
+
+Fields:
+
+-  ``pub index: usize``: Zero-based shard index within the wave.
+-  ``pub items: Vec<WorkId>``: Ordered work node IDs assigned to this worker shard.
+-  ``pub scopes: Vec<String>``: Normalized, sorted, deduplicated resource scopes owned by this shard.
+-  ``pub weight: u64``: Sum of work weights across ``items``.
+-  ``pub critical: bool``: Whether this shard contains at least one CPM-critical node.
+-  ``pub has_unscoped: bool``: Whether any node in this shard has no declared resource scopes.
+
+ClaimWait
+---------
+
+.. code:: rust
+
+   #[derive(Debug, Clone, PartialEq, Eq)]
+   pub struct ClaimWait
+
+One active node fenced out of immediate dispatch by a live claim.
+
+Fields:
+
+-  ``pub item: WorkId``: Blocked work node ID.
+-  ``pub holders: Vec<WorkId>``: Blocking holder IDs, sorted and deduplicated.
+-  ``pub shared: Vec<String>``: Colliding resource scopes or blocking dependency IDs, sorted and deduplicated.
+
+ClaimWave
+---------
+
+.. code:: rust
+
+   #[derive(Debug, Clone, PartialEq, Eq)]
+   pub struct ClaimWave
+
+One topological wave of conflict-free parallel shards.
+
+Fields:
+
+-  ``pub index: usize``: Zero-based wave index.
+-  ``pub shards: Vec<ClaimShard>``: Conflict-free shards scheduled to execute concurrently in this wave.
+-  ``pub total_weight: u64``: Sum of shard weights across this wave.
+-  ``pub max_shard_weight: u64``: Maximum weight of any single shard in this wave.
+
+ClaimWavePlan
+-------------
+
+.. code:: rust
+
+   #[derive(Debug, Clone, PartialEq)]
+   pub struct ClaimWavePlan
+
+Complete conflict-clustered, K-worker LPT wave schedule over active nodes.
+
+Fields:
+
+-  ``pub workers: usize``: Effective worker count used for LPT sharding (``workers.max(1)``).
+-  ``pub fence_active: bool``: Whether live ``Claimed=/=Running`` nodes were fenced into ``waits``.
+-  ``pub waves: Vec<ClaimWave>``: Ordered execution waves of conflict-free shards.
+-  ``pub waits: Vec<ClaimWait>``: Nodes waiting on live claims (by resource conflict or dependency).
+-  ``pub unscoped: Vec<WorkId>``: Free nodes with no declared resource scopes.
+-  ``pub cpm: ScheduleReport``: CPM schedule report over the scheduled (free) nodes.
+
 LeaseStatus
 -----------
 
@@ -34,15 +105,15 @@ Live lease diagnostic row for one currently claimed or running node.
 
 Fields:
 
-- ``pub id: WorkId``
-- ``pub status: &'static str``
-- ``pub holder: WorkId``
-- ``pub cas_gen: u64``
-- ``pub updated_unix: u64``
-- ``pub elapsed_secs: u64``
-- ``pub remaining_secs: u64``
-- ``pub stale: bool``
-- ``pub summary: String``
+-  ``pub id: WorkId``
+-  ``pub status: &'static str``
+-  ``pub holder: WorkId``
+-  ``pub cas_gen: u64``
+-  ``pub updated_unix: u64``
+-  ``pub elapsed_secs: u64``
+-  ``pub remaining_secs: u64``
+-  ``pub stale: bool``
+-  ``pub summary: String``
 
 NodeSchedule
 ------------
@@ -56,16 +127,16 @@ CPM schedule metrics for one active (unfinished, unarchived) work node.
 
 Fields:
 
-- ``pub id: WorkId``
-- ``pub summary: String``
-- ``pub es: u32``: Earliest start time (unit-duration hops from roots).
-- ``pub ef: u32``: Earliest finish time (``es + 1``).
-- ``pub ls: u32``: Latest start time without delaying the overall makespan.
-- ``pub lf: u32``: Latest finish time without delaying the overall makespan.
-- ``pub total_float: u32``: Total float (``ls - es``): maximum delay before slipping the makespan.
-- ``pub free_float: u32``: Free float: maximum delay before slipping any immediate successor's ``es``.
-- ``pub critical: bool``: Whether this node sits on a critical path (``total_float == 0``).
-- ``pub wave: u32``: Topological execution wave index (equals ``es``).
+-  ``pub id: WorkId``
+-  ``pub summary: String``
+-  ``pub es: u32``: Earliest start time.
+-  ``pub ef: u32``: Earliest finish time (``es + weight``).
+-  ``pub ls: u32``: Latest start time without delaying the overall makespan.
+-  ``pub lf: u32``: Latest finish time without delaying the overall makespan.
+-  ``pub total_float: u32``: Total float (``ls - es``): maximum delay before slipping the makespan.
+-  ``pub free_float: u32``: Free float: maximum delay before slipping any immediate successor's ``es``.
+-  ``pub critical: bool``: Whether this node sits on a critical path (``total_float == 0``).
+-  ``pub wave: u32``: Zero-based topological execution wave index.
 
 ScheduleReport
 --------------
@@ -79,17 +150,17 @@ Complete CPM schedule report over all active (unfinished, unarchived) nodes.
 
 Fields:
 
-- ``pub total_work: usize``: Total active work count (``W``).
-- ``pub makespan: u32``: Critical path length / span (``D``), in unit steps.
-- ``pub work_span_ratio: f64``: Average parallelism bound ``W / D`` (Brent's theorem lower bound on speedup).
-- ``pub max_parallelism: usize``: Maximum concurrent width across all topological waves.
-- ``pub waves: Vec<Vec<WorkId>>``: Topological execution waves (``waves[w]`` holds node IDs starting at wave ``w``).
-- ``pub critical_path: Vec<WorkId>``: One deterministic longest critical path (root to sink).
-- ``pub nodes: Vec<NodeSchedule>``: Per-node CPM schedule metrics sorted by ``(wave, total_float, id)``.
-- ``pub redundant_edges: Vec<(WorkId, WorkId)>``: Transitive-reduction redundant edges ``(parent, child)`` where ``parent`` already reaches ``child`` via a path of length >= 2.
+-  ``pub total_work: usize``: Total active work (``W``, sum of node weights).
+-  ``pub makespan: u32``: Critical path length / span (``D``).
+-  ``pub work_span_ratio: f64``: Average parallelism bound ``W / D`` (Brent's theorem lower bound on speedup).
+-  ``pub max_parallelism: usize``: Maximum concurrent width across all topological waves.
+-  ``pub waves: Vec<Vec<WorkId>>``: Topological execution waves (``waves[w]`` holds node IDs starting at wave ``w``).
+-  ``pub critical_path: Vec<WorkId>``: One deterministic longest critical path (root to sink).
+-  ``pub nodes: Vec<NodeSchedule>``: Per-node CPM schedule metrics sorted by ``(wave, total_float, id)``.
+-  ``pub redundant_edges: Vec<(WorkId, WorkId)>``: Transitive-reduction redundant edges ``(parent, child)`` where ``parent`` already reaches ``child`` via a path of length >= 2.
 
-role\ :sub:`affinity`\ \_tier
------------------------------
+role\ :sub:`affinitytier`
+-------------------------
 
 .. code:: rust
 
@@ -98,9 +169,9 @@ role\ :sub:`affinity`\ \_tier
 
 Affinity tier of a work node to a worker's role:
 
-- 0: Exact match (node.role == worker\ :sub:`role`), or both are Unset/General
-- 1: Flexible match (node.role is Unset/General, or worker\ :sub:`role` is Unset/General)
-- 2: Mismatched specialization (e.g. Explorer assigned to Verifier when alternatives exist)
+-  0: Exact match (node.role == worker\ :sub:`role`), or both are Unset/General
+-  1: Flexible match (node.role is Unset/General, or worker\ :sub:`role` is Unset/General)
+-  2: Mismatched specialization (e.g. Explorer assigned to Verifier when alternatives exist)
 
 Absent
 ------
@@ -114,10 +185,10 @@ Why a seat's work graph could not be read.
 
 Variants:
 
-- ``NoDirectory``: No directory at all: this seat has never had a graph here.
-- ``NotDirectory``: A path exists there, but it is not a directory.
-- ``NoSnapshot``: A directory with no snapshot in it.
-- ``Unreadable``: A snapshot that could not be parsed, and the reason given.
+-  ``NoDirectory``: No directory at all: this seat has never had a graph here.
+-  ``NotDirectory``: A path exists there, but it is not a directory.
+-  ``NoSnapshot``: A directory with no snapshot in it.
+-  ``Unreadable``: A snapshot that could not be parsed, and the reason given.
 
 EdgeKind
 --------
@@ -133,11 +204,11 @@ Why an edge orders two nodes.
 
 Variants:
 
-- ``Hard``
-- ``Needs``
-- ``Pin``
-- ``History``
-- ``Advisory``
+-  ``Hard``
+-  ``Needs``
+-  ``Pin``
+-  ``History``
+-  ``Advisory``
 
 EdgeKind::blocks
 ~~~~~~~~~~~~~~~~
@@ -179,8 +250,8 @@ A call that could not be applied.
 
 Variants:
 
-- ``Cycle``: ``node`` is on the cycle. For a refused link, it is the child that would have gained the edge.
-- ``Msg``: A refusal whose text is already the whole message.
+-  ``Cycle``: ``node`` is on the cycle. For a refused link, it is the child that would have gained the edge.
+-  ``Msg``: A refusal whose text is already the whole message.
 
 WorkFields
 ----------
@@ -194,12 +265,12 @@ The fields an upsert sets on a node.
 
 Fields:
 
-- ``pub kind: WorkKind``: What sort of work it is.
-- ``pub status: WorkStatus``: The status asked for. Readiness is still derived from the dependencies.
-- ``pub role: WorkRole``: Who the work is for.
-- ``pub parent: WorkId``: The node this one hangs under, or zero.
-- ``pub actor: WorkId``: Who is asking, for the ledger.
-- ``pub summary: &'a str``: The one open text field.
+-  ``pub kind: WorkKind``: What sort of work it is.
+-  ``pub status: WorkStatus``: The status asked for. Readiness is still derived from the dependencies.
+-  ``pub role: WorkRole``: Who the work is for.
+-  ``pub parent: WorkId``: The node this one hangs under, or zero.
+-  ``pub actor: WorkId``: Who is asking, for the ledger.
+-  ``pub summary: &'a str``: The one open text field.
 
 WorkGraph
 ---------
@@ -217,7 +288,19 @@ WorkGraph::schedule\ :sub:`report`
    #[must_use]
    pub fn schedule_report(&self) -> ScheduleReport
 
-Compute full CPM schedule (``ES``, ``EF``, ``LS``, ``LF``, total float, free float, critical path, topological waves, Brent ``W/D`` ratio, and Aho-Garey-Ullman transitive reduction redundant edges) over all active (non-terminal, non-archived) nodes.
+Compute full CPM schedule (``ES``, ``EF``, ``LS``, ``LF``, total float, free float, critical path, topological waves, Brent ``W/D`` ratio, and Aho-Garey-Ullman transitive reduction redundant edges) over all active (non-terminal, non-archived) nodes using each node's ``weight.max(1)``.
+
+WorkGraph::wave\ :sub:`plan`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. code:: rust
+
+   #[must_use]
+   pub fn wave_plan(&self, workers: usize, fence_active: bool) -> ClaimWavePlan
+
+Compute a conflict-clustered, K-worker LPT wave schedule over active (non-terminal, non-archived) nodes via ``wavesched::plan_waves``.
+
+When ``fence_active`` is ``true``, currently ``Claimed`` and ``Running`` nodes are treated as live resource holds so conflicting or dependent active nodes are fenced into ``ClaimWavePlan::waits``.
 
 WorkGraph::now
 ~~~~~~~~~~~~~~
@@ -287,6 +370,44 @@ WorkGraph::upsert
 
 What an upsert is asserting about a node.
 
+WorkGraph::upsert\ :sub:`withschedule`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. code:: rust
+
+   pub fn upsert_with_schedule(
+           &mut self,
+           id: WorkId,
+           fields: WorkFields<'_>,
+           weight: Option<u64>,
+           resources: Option<Vec<String>>,
+       ) -> Result<WorkId, String>
+
+Create or update a node, optionally setting scheduling ``weight`` (>= 1) and/or ``resources`` scopes. Passing ``None`` leaves an existing node's stored value unchanged (and uses defaults ``weight = 1``, ``resources = []`` for a new node).
+
+WorkGraph::set\ :sub:`weight`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. code:: rust
+
+   pub fn set_weight(&mut self, id: WorkId, weight: u64, actor: WorkId) -> Result<(), String>
+
+Set the work weight / duration estimate for a non-terminal node. Weight must be at least 1.
+
+WorkGraph::set\ :sub:`resources`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. code:: rust
+
+   pub fn set_resources(
+           &mut self,
+           id: WorkId,
+           resources: Vec<String>,
+           actor: WorkId,
+       ) -> Result<(), String>
+
+Replace the resource scopes declared on a non-terminal node.
+
 WorkGraph::link\ :sub:`dep`
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -339,6 +460,16 @@ WorkGraph::critical\ :sub:`depth`
 
 The longest chain of unfinished work below each node, unit cost: the list-scheduling priority (Hu, doi:10.1287/opre.9.6.841; Graham, doi:10.1137/0117039). Finished and archived nodes count for nothing.
 
+WorkGraph::critical\ :sub:`depthof`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. code:: rust
+
+   #[must_use]
+   pub fn critical_depth_of(&self, id: WorkId) -> u32
+
+Critical depth (longest chain of unfinished, unarchived work waiting below ``id``), matching ``self.critical_depth().get(&id).copied().unwrap_or(0)`` without traversing unrelated components of the graph.
+
 WorkGraph::ready\ :sub:`view`
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -349,8 +480,18 @@ WorkGraph::ready\ :sub:`view`
 
 The nodes a seat may take right now: unblocked and unfinished, the predicate ``claim`` enforces. Deepest chain first, then most recently touched, then id.
 
-WorkGraph::ready\ :sub:`view`\ \_hrrn
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+WorkGraph::ready\ :sub:`viewwithdepths`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. code:: rust
+
+   #[must_use]
+   pub fn ready_view_with_depths(&self) -> Vec<(&WorkNode, u32)>
+
+Like ``WorkGraph::ready_view``, returning each ready node paired with its critical depth from the same single pass.
+
+WorkGraph::ready\ :sub:`viewhrrn`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. code:: rust
 
@@ -361,8 +502,18 @@ Anti-starvation ready queue using Highest Response Ratio Next (HRRN): priority `
 
 Preserves critical-path urgency when work is fresh while guaranteeing that long-waiting shallow nodes eventually overtake newly arriving deep chains and never starve.
 
-WorkGraph::ready\ :sub:`view`\ \_balanced
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+WorkGraph::ready\ :sub:`viewhrrnwithdepths`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. code:: rust
+
+   #[must_use]
+   pub fn ready_view_hrrn_with_depths(&self, aging_secs: u64) -> Vec<(&WorkNode, u32)>
+
+Like ``WorkGraph::ready_view_hrrn``, returning each ready node paired with its critical depth from the same single pass.
+
+WorkGraph::ready\ :sub:`viewbalanced`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. code:: rust
 
@@ -376,14 +527,29 @@ WorkGraph::ready\ :sub:`view`\ \_balanced
 
 Ready nodes ordered by balanced suitability for ``(role, assignee)``:
 
-- 1. Critical depth slack bands: candidates within ``slack`` of the maximum critical depth form Band 0, preserving critical-path progress.
-- 2. Role affinity: exact match (tier 0) before general/unset (tier 1) before mismatched specialization (tier 2).
-- 3. Worker dispersion / Power-of-Two choices: pseudo-random hash ranking seeded by worker identity so concurrent workers naturally inspect distinct candidates without central lock contention.
-- 4. Starvation prevention: older ready nodes (updated\ :sub:`unix`) are prioritized.
-- 5. Deterministic tie-break by node id.
+-  1. Critical depth slack bands: candidates within ``slack`` of the maximum critical depth form Band 0, preserving critical-path progress.
+-  2. Role affinity: exact match (tier 0) before general/unset (tier 1) before mismatched specialization (tier 2).
+-  3. Worker dispersion / Power-of-Two choices: pseudo-random hash ranking seeded by worker identity so concurrent workers naturally inspect distinct candidates without central lock contention.
+-  4. Starvation prevention: older ready nodes (updated\ :sub:`unix`) are prioritized.
+-  5. Deterministic tie-break by node id.
 
-WorkGraph::select\ :sub:`balanced`\ \_ready
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+WorkGraph::ready\ :sub:`viewbalancedwithdepths`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. code:: rust
+
+   #[must_use]
+   pub fn ready_view_balanced_with_depths(
+           &self,
+           role: WorkRole,
+           assignee: WorkId,
+           slack: usize,
+       ) -> Vec<(&WorkNode, u32)>
+
+Like ``WorkGraph::ready_view_balanced``, returning each ready node paired with its critical depth from the same single pass.
+
+WorkGraph::select\ :sub:`balancedready`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. code:: rust
 
@@ -568,8 +734,8 @@ WorkGraph::open\ :sub:`dir`
 
 The graph in a directory, or why there is none: no directory, an unreadable snapshot, or an empty graph. Readers need the difference.
 
-WorkGraph::load\ :sub:`for`\ \_write
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+WorkGraph::load\ :sub:`forwrite`
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. code:: rust
 
@@ -599,7 +765,7 @@ WorkGraph::save\ :sub:`dir`
 
    pub fn save_dir(&self, dir: &Path) -> Result<(), String>
 
-Atomic replace of ``$dir/work.bin`` (unpacked Cap'n), then the nodes prune dropped onto ``pruned.log``.
+Atomic replace of ``$dir/work.bin`` (unpacked Cap'n), optional ``$dir/schedule.tsv`` for non-default scheduling fields, then the nodes prune dropped onto ``pruned.log``.
 
 WorkKind
 --------
@@ -611,11 +777,11 @@ WorkKind
 
 Variants:
 
-- ``Unset``
-- ``Goal``
-- ``Step``
-- ``Task``
-- ``Molecule``
+-  ``Unset``
+-  ``Goal``
+-  ``Step``
+-  ``Task``
+-  ``Molecule``
 
 WorkKind::as\ :sub:`str`
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -645,11 +811,11 @@ The ledger lives in memory only. ``work.bin`` does not store it, so a command-li
 
 Fields:
 
-- ``pub seq: u64``
-- ``pub ts_unix: u64``
-- ``pub work_id: WorkId``
-- ``pub actor: WorkId``
-- ``pub op: &'static str``: Closed op tag (static str interned as &'static str in practice).
+-  ``pub seq: u64``
+-  ``pub ts_unix: u64``
+-  ``pub work_id: WorkId``
+-  ``pub actor: WorkId``
+-  ``pub op: &'static str``: Closed op tag (static str interned as &'static str in practice).
 
 WorkNode
 --------
@@ -661,20 +827,22 @@ WorkNode
 
 Fields:
 
-- ``pub id: WorkId``
-- ``pub kind: WorkKind``
-- ``pub status: WorkStatus``
-- ``pub role: WorkRole``
-- ``pub assignee: WorkId``
-- ``pub parent: WorkId``
-- ``pub deps: Vec<WorkId>``
-- ``pub dep_kinds: Vec<EdgeKind>``: Kind of each ``deps`` entry, in the same order. A missing slot is hard, which is what a snapshot written before kinds stores.
-- ``pub cas_gen: u64``
-- ``pub created_unix: u64``
-- ``pub updated_unix: u64``
-- ``pub finished_unix: u64``
-- ``pub summary: String``: Sole open-content field (writer-owned length).
-- ``pub archived: bool``: Soft hide. Only legal on a terminal node.
+-  ``pub id: WorkId``
+-  ``pub kind: WorkKind``
+-  ``pub status: WorkStatus``
+-  ``pub role: WorkRole``
+-  ``pub assignee: WorkId``
+-  ``pub parent: WorkId``
+-  ``pub deps: Vec<WorkId>``
+-  ``pub dep_kinds: Vec<EdgeKind>``: Kind of each ``deps`` entry, in the same order. A missing slot is hard, which is what a snapshot written before kinds stores.
+-  ``pub cas_gen: u64``
+-  ``pub created_unix: u64``
+-  ``pub updated_unix: u64``
+-  ``pub finished_unix: u64``
+-  ``pub summary: String``: Sole open-content field (writer-owned length).
+-  ``pub archived: bool``: Soft hide. Only legal on a terminal node.
+-  ``pub weight: u64``: Estimated work weight / duration for weighted CPM and wave scheduling (default 1).
+-  ``pub resources: Vec<String>``: Resource scopes touched by this node (e.g. ``crates/foo``, ``target:gpu``).
 
 WorkNode::kind\ :sub:`at`
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -705,13 +873,13 @@ WorkRole
 
 Variants:
 
-- ``Unset``
-- ``Explore``
-- ``Architect``
-- ``Implementor``
-- ``Verifier``
-- ``Orchestrator``
-- ``General``
+-  ``Unset``
+-  ``Explore``
+-  ``Architect``
+-  ``Implementor``
+-  ``Verifier``
+-  ``Orchestrator``
+-  ``General``
 
 WorkRole::as\ :sub:`str`
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -739,14 +907,14 @@ Work node status (CAS claim/complete).
 
 Variants:
 
-- ``Todo``
-- ``Ready``
-- ``Claimed``
-- ``Running``
-- ``Blocked``
-- ``Done``
-- ``Failed``
-- ``Cancelled``
+-  ``Todo``
+-  ``Ready``
+-  ``Claimed``
+-  ``Running``
+-  ``Blocked``
+-  ``Done``
+-  ``Failed``
+-  ``Cancelled``
 
 WorkStatus::as\ :sub:`str`
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -778,6 +946,15 @@ CYCLE\ :sub:`EXIT`
 
 Process status for ``Fault::Cycle``. 1 is every other refusal, 2 is arguments the command line could not read.
 
+SCHEDULE\ :sub:`FILE`
+---------------------
+
+.. code:: rust
+
+   pub const SCHEDULE_FILE: &str = "schedule.tsv"
+
+Sidecar metadata file beside ``work.bin`` storing non-default scheduling fields (``weight`` and ``resources``). Omitted when every node uses the defaults (``weight == 1`` and empty ``resources``), keeping ``work.bin`` byte-identical to earlier releases.
+
 SNAP\ :sub:`FILE`
 -----------------
 
@@ -787,8 +964,8 @@ SNAP\ :sub:`FILE`
 
 Snapshot filename under the host state dir (unpacked Cap'n, mmap).
 
-mint\ :sub:`work`\ \_id
------------------------
+mint\ :sub:`workid`
+-------------------
 
 .. code:: rust
 
@@ -815,8 +992,8 @@ Wire id is two u64 halves (xxHash3-128). Zero = unset / mint.
 
 Fields:
 
-- ``pub hi: u64``
-- ``pub lo: u64``
+-  ``pub hi: u64``
+-  ``pub lo: u64``
 
 WorkId::is\ :sub:`zero`
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -841,8 +1018,8 @@ WorkId::from\ :sub:`hex`
 
    pub fn from_hex(s: &str) -> Option<Self>
 
-WorkId::to\ :sub:`be`\ \_bytes
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+WorkId::to\ :sub:`bebytes`
+~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. code:: rust
 
@@ -964,8 +1141,8 @@ Move the graph in use into the first default, when the defaults picked a later o
 
 Fails when either directory cannot be made or locked, or a file in it cannot be moved.
 
-decode\ :sub:`node`\ \_capnp
-----------------------------
+decode\ :sub:`nodecapnp`
+------------------------
 
 .. code:: rust
 
@@ -973,8 +1150,8 @@ decode\ :sub:`node`\ \_capnp
 
 Decode a single binary Cap'n Proto ``Node`` message.
 
-decode\ :sub:`nodes`\ \_capnp
------------------------------
+decode\ :sub:`nodescapnp`
+-------------------------
 
 .. code:: rust
 
@@ -982,8 +1159,8 @@ decode\ :sub:`nodes`\ \_capnp
 
 Decode a binary Cap'n Proto ``Snap`` message back into its nodes.
 
-encode\ :sub:`node`\ \_capnp
-----------------------------
+encode\ :sub:`nodecapnp`
+------------------------
 
 .. code:: rust
 
@@ -991,8 +1168,8 @@ encode\ :sub:`node`\ \_capnp
 
 Encode a single node as a binary Cap'n Proto ``Node`` message.
 
-encode\ :sub:`nodes`\ \_capnp
------------------------------
+encode\ :sub:`nodescapnp`
+-------------------------
 
 .. code:: rust
 
@@ -1007,8 +1184,8 @@ SNAP\ :sub:`BIN`
 
    pub const SNAP_BIN: &str = "work.bin"
 
-DEFAULT\ :sub:`LEASE`\ \_SECS
------------------------------
+DEFAULT\ :sub:`LEASESECS`
+-------------------------
 
 .. code:: rust
 
