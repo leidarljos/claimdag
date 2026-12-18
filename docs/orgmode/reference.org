@@ -82,12 +82,16 @@ List nodes, newest first. Default is live work only
 Usage: claimdag list [OPTIONS]
 
 Options:
-      --terminal  Include non-archived terminal nodes
-      --archived  Include archived nodes
-      --all       Every node, including archived terminals
-      --json      Machine JSON (TUI and hosts). Default is text lines
-      --capnp     Binary Cap'n Proto Snap wire output on stdout
-  -h, --help      Print help
+      --terminal         Include non-archived terminal nodes
+      --archived         Include archived nodes
+      --all              Every node, including archived terminals
+      --status <STATUS>  Keep nodes with this status. Repeat to match any. A filter only narrows the view. Done nodes appear only in a view that shows them (--terminal, --all, or --archived for archived ones)
+      --assignee <ID>    Keep nodes assigned to this 32-hex actor. Repeat to match any
+      --kind <KIND>      Keep nodes of this kind. Repeat to match any of them
+  -n, --limit <N>        Keep the first N nodes after the other filters, 1 or more
+      --json             Machine JSON (TUI and hosts). Default is text lines
+      --capnp            Binary Cap'n Proto Snap wire output on stdout
+  -h, --help             Print help
 
 $ claimdag get --help
 Print one node by 32-hex id

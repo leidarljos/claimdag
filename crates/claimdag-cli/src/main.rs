@@ -39,6 +39,21 @@ enum Cmd {
         /// Every node, including archived terminals.
         #[arg(long)]
         all: bool,
+        /// Keep nodes with this status. Repeat to match any.
+        /// A filter only narrows the view. Done nodes appear only in a
+        /// view that shows them (--terminal, --all, or --archived for
+        /// archived ones).
+        #[arg(long, value_name = "STATUS")]
+        status: Vec<String>,
+        /// Keep nodes assigned to this 32-hex actor. Repeat to match any.
+        #[arg(long, value_name = "ID")]
+        assignee: Vec<String>,
+        /// Keep nodes of this kind. Repeat to match any of them.
+        #[arg(long, value_name = "KIND")]
+        kind: Vec<String>,
+        /// Keep the first N nodes after the other filters, 1 or more.
+        #[arg(short = 'n', long = "limit", value_name = "N")]
+        limit: Option<u64>,
         /// Machine JSON (TUI and hosts). Default is text lines.
         #[arg(long)]
         json: bool,
@@ -310,6 +325,118 @@ fn parse_role(raw: &str) -> Result<WorkRole, String> {
             "bad role {raw}: expected unset, explore, architect, implementor, verifier, orchestrator, or general"
         )
     })
+}
+
+/// The words `list` prints for a status, in the order the enum prints them.
+fn status_labels() -> [&'static str; 8] {
+    [
+        WorkStatus::Todo.as_str(),
+        WorkStatus::Ready.as_str(),
+        WorkStatus::Claimed.as_str(),
+        WorkStatus::Running.as_str(),
+        WorkStatus::Blocked.as_str(),
+        WorkStatus::Done.as_str(),
+        WorkStatus::Failed.as_str(),
+        WorkStatus::Cancelled.as_str(),
+    ]
+}
+
+/// The words `list` prints for a kind, in the order the enum prints them.
+fn kind_labels() -> [&'static str; 5] {
+    [
+        WorkKind::Unset.as_str(),
+        WorkKind::Goal.as_str(),
+        WorkKind::Step.as_str(),
+        WorkKind::Task.as_str(),
+        WorkKind::Molecule.as_str(),
+    ]
+}
+
+/// `a, b, or c` from the words the enum already prints.
+fn join_words(words: &[&str]) -> String {
+    let Some((last, rest)) = words.split_last() else {
+        return String::new();
+    };
+    if rest.is_empty() {
+        return (*last).to_string();
+    }
+    format!("{}, or {last}", rest.join(", "))
+}
+
+fn parse_listed_status(raw: &str) -> Result<WorkStatus, String> {
+    WorkStatus::parse_str(raw).ok_or_else(|| {
+        format!(
+            "bad --status {raw}: expected {}",
+            join_words(&status_labels())
+        )
+    })
+}
+
+fn parse_listed_kind(raw: &str) -> Result<WorkKind, String> {
+    WorkKind::parse_str(raw)
+        .ok_or_else(|| format!("bad --kind {raw}: expected {}", join_words(&kind_labels())))
+}
+
+fn parse_limit(limit: Option<u64>) -> Result<Option<u64>, String> {
+    match limit {
+        Some(0) => Err("bad -n 0: N is a whole number of 1 or more".into()),
+        other => Ok(other),
+    }
+}
+
+/// What `list` was asked to keep. Visibility flags are not filters.
+struct ListSel<'a> {
+    terminal: bool,
+    archived: bool,
+    all: bool,
+    status: &'a [String],
+    assignee: &'a [String],
+    kind: &'a [String],
+    limit: Option<u64>,
+}
+
+/// The nodes `list` prints for this view and these filters.
+///
+/// A filter only narrows the view. Done nodes appear only in a view
+/// that shows them (`--terminal`, `--all`, or `--archived` for
+/// archived ones).
+fn selected_nodes<'a>(g: &'a WorkGraph, sel: &ListSel<'_>) -> Result<Vec<&'a WorkNode>, String> {
+    let statuses: Vec<WorkStatus> = sel
+        .status
+        .iter()
+        .map(|raw| parse_listed_status(raw))
+        .collect::<Result<_, _>>()?;
+    let assignees: Vec<WorkId> = sel
+        .assignee
+        .iter()
+        .map(|raw| parse_id(raw, g))
+        .collect::<Result<_, _>>()?;
+    let kinds: Vec<WorkKind> = sel
+        .kind
+        .iter()
+        .map(|raw| parse_listed_kind(raw))
+        .collect::<Result<_, _>>()?;
+    let limit = parse_limit(sel.limit)?;
+    let (show_terminal, show_archived) = if sel.all {
+        (true, true)
+    } else {
+        (sel.terminal, sel.archived)
+    };
+    let mut nodes = g.list_view(show_terminal, show_archived);
+    if !statuses.is_empty() {
+        nodes.retain(|node| statuses.contains(&node.status));
+    }
+    if !assignees.is_empty() {
+        nodes.retain(|node| assignees.contains(&node.assignee));
+    }
+    if !kinds.is_empty() {
+        nodes.retain(|node| kinds.contains(&node.kind));
+    }
+    if let Some(limit) = limit {
+        let keep = usize::try_from(limit).unwrap_or(usize::MAX);
+        nodes.truncate(keep);
+    }
+    Ok(nodes)
 }
 
 fn parse_id(s: &str, g: &WorkGraph) -> Result<WorkId, String> {
@@ -637,15 +764,25 @@ fn run() -> Result<(), String> {
             terminal,
             archived,
             all,
+            status,
+            assignee,
+            kind,
+            limit,
             json,
             capnp,
         } => {
-            let (show_terminal, show_archived) = if all {
-                (true, true)
-            } else {
-                (terminal, archived)
-            };
-            let nodes = g.list_view(show_terminal, show_archived);
+            let nodes = selected_nodes(
+                &g,
+                &ListSel {
+                    terminal,
+                    archived,
+                    all,
+                    status: &status,
+                    assignee: &assignee,
+                    kind: &kind,
+                    limit,
+                },
+            )?;
             if capnp {
                 use std::io::Write;
                 let bytes = claimdag::encode_nodes_capnp(&nodes)?;
