@@ -92,7 +92,7 @@ $ claimdag --dir /tmp/demo-seat archive $a
 - Summary is the only open text field.
 - `claim` is CAS on `gen` (omit `--gen` to ignore). Terminal is sticky.
 - `archive` sets a flag on a terminal node. The status stays the terminal status it already had. The node stays in the snapshot.
-- Default `list` is live work only (`--terminal`, `--archived`, `--all`).
+- Default `list` is live work only (`--terminal`, `--archived`, `--all`). `--status`, `--assignee`, `--kind` and `-n` narrow that view.
 - `link` is a boolean hard dependency.
 - `ready` is unblocked and unheld, deepest chain first. Take the first one.
 
