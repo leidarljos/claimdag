@@ -1964,7 +1964,9 @@ mod tests {
             g8.get(extra_commit).is_some(),
             "post-recovery steady-state read must still see the recovered node"
         );
-        let g9 = server.reading().expect("second steady-state read after recovery");
+        let g9 = server
+            .reading()
+            .expect("second steady-state read after recovery");
         assert!(
             Arc::ptr_eq(&g8, &g9),
             "post-recovery steady-state snapshot should warm the cache again"
