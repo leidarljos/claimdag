@@ -480,7 +480,8 @@ impl ClaimdagServer {
     /// even when `work.bin` has not moved yet.
     fn reading(&self) -> Result<Arc<WorkGraph>, Fail> {
         let dir = self.dir();
-        if let Some(stamps) = stat_graph_files(&dir) {
+        let before = stat_graph_files(&dir);
+        if let Some(stamps) = before {
             let guard = self
                 .cache
                 .read()
@@ -499,13 +500,15 @@ impl ClaimdagServer {
                 return Err(bad(absent.to_string()));
             }
         };
-        // `open_dir` applies a pending commit, so the stamp taken above can
-        // name a `work.commit` and a `work.bin` that recovery just replaced.
-        match stat_graph_files(&dir) {
-            Some(stamps) => {
-                self.update_cache(dir, stamps, Arc::clone(&graph));
+        // Only cache when the on-disk stamps did not move across `open_dir`
+        // and no pending `work.commit` is present. Otherwise a concurrent
+        // save between `open_dir` and the second stat could pin an older
+        // `WorkGraph` under the newer `work.bin` stamp.
+        match (before, stat_graph_files(&dir)) {
+            (Some(b), Some(after)) if b == after && after.commit.is_none() => {
+                self.update_cache(dir, after, Arc::clone(&graph));
             }
-            None => self.invalidate_cache(&dir),
+            _ => self.invalidate_cache(&dir),
         }
         Ok(graph)
     }
