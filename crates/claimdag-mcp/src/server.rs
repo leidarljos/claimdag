@@ -71,29 +71,32 @@ fn stat_one(dir: &Path, name: &str) -> Option<FileStamp> {
         .map(|meta| FileStamp::from_metadata(&meta))
 }
 
-fn stat_graph_files(
-    dir: &Path,
-) -> Option<(
-    FileStamp,
-    Option<FileStamp>,
-    Option<FileStamp>,
-    Option<FileStamp>,
-)> {
-    let snap = stat_one(dir, claimdag::SNAP_BIN)?;
-    let pruned = stat_one(dir, PRUNED_LOG);
-    let schedule = stat_one(dir, SCHEDULE_TSV);
-    let commit = stat_one(dir, COMMIT_FILE);
-    Some((snap, pruned, schedule, commit))
-}
-
-struct CachedGraph {
-    dir: PathBuf,
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GraphStamps {
     snap: FileStamp,
     pruned: Option<FileStamp>,
     schedule: Option<FileStamp>,
     /// Pending crash commit. Absent and present are different stamps, so a
     /// `work.commit` that appears beside an unchanged `work.bin` misses.
     commit: Option<FileStamp>,
+}
+
+fn stat_graph_files(dir: &Path) -> Option<GraphStamps> {
+    let snap = stat_one(dir, claimdag::SNAP_BIN)?;
+    let pruned = stat_one(dir, PRUNED_LOG);
+    let schedule = stat_one(dir, SCHEDULE_TSV);
+    let commit = stat_one(dir, COMMIT_FILE);
+    Some(GraphStamps {
+        snap,
+        pruned,
+        schedule,
+        commit,
+    })
+}
+
+struct CachedGraph {
+    dir: PathBuf,
+    stamps: GraphStamps,
     graph: Arc<WorkGraph>,
 }
 
@@ -447,27 +450,12 @@ impl ClaimdagServer {
         claimdag::locate(None).dir().to_path_buf()
     }
 
-    fn update_cache(
-        &self,
-        dir: PathBuf,
-        snap: FileStamp,
-        pruned: Option<FileStamp>,
-        schedule: Option<FileStamp>,
-        commit: Option<FileStamp>,
-        graph: Arc<WorkGraph>,
-    ) {
+    fn update_cache(&self, dir: PathBuf, stamps: GraphStamps, graph: Arc<WorkGraph>) {
         let mut guard = self
             .cache
             .write()
             .unwrap_or_else(|poison| poison.into_inner());
-        *guard = Some(CachedGraph {
-            dir,
-            snap,
-            pruned,
-            schedule,
-            commit,
-            graph,
-        });
+        *guard = Some(CachedGraph { dir, stamps, graph });
     }
 
     fn invalidate_cache(&self, dir: &Path) {
@@ -492,18 +480,15 @@ impl ClaimdagServer {
     /// even when `work.bin` has not moved yet.
     fn reading(&self) -> Result<Arc<WorkGraph>, Fail> {
         let dir = self.dir();
-        if let Some((snap, pruned, schedule, commit)) = stat_graph_files(&dir) {
+        if let Some(stamps) = stat_graph_files(&dir) {
             let guard = self
                 .cache
                 .read()
                 .unwrap_or_else(|poison| poison.into_inner());
-            if let Some(entry) = guard.as_ref().filter(|entry| {
-                entry.dir == dir
-                    && entry.snap == snap
-                    && entry.pruned == pruned
-                    && entry.schedule == schedule
-                    && entry.commit == commit
-            }) {
+            if let Some(entry) = guard
+                .as_ref()
+                .filter(|entry| entry.dir == dir && entry.stamps == stamps)
+            {
                 return Ok(Arc::clone(&entry.graph));
             }
         }
@@ -517,8 +502,8 @@ impl ClaimdagServer {
         // `open_dir` applies a pending commit, so the stamp taken above can
         // name a `work.commit` and a `work.bin` that recovery just replaced.
         match stat_graph_files(&dir) {
-            Some((snap, pruned, schedule, commit)) => {
-                self.update_cache(dir, snap, pruned, schedule, commit, Arc::clone(&graph));
+            Some(stamps) => {
+                self.update_cache(dir, stamps, Arc::clone(&graph));
             }
             None => self.invalidate_cache(&dir),
         }
@@ -574,15 +559,8 @@ impl ClaimdagServer {
         }
         let graph = Arc::new(graph);
         match stat_graph_files(dir) {
-            Some((snap, pruned, schedule, commit)) => {
-                self.update_cache(
-                    dir.to_path_buf(),
-                    snap,
-                    pruned,
-                    schedule,
-                    commit,
-                    Arc::clone(&graph),
-                );
+            Some(stamps) => {
+                self.update_cache(dir.to_path_buf(), stamps, Arc::clone(&graph));
             }
             None => self.invalidate_cache(dir),
         }
