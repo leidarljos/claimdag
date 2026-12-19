@@ -2312,6 +2312,17 @@ impl WorkGraph {
     /// The graph in a directory, or why there is none: no directory, an
     /// unreadable snapshot, or an empty graph. Readers need the difference.
     pub fn open_dir(dir: &Path) -> Result<Self, Absent> {
+        Self::open_recovered(dir, false)
+    }
+
+    /// Load `dir` after a pending `work.commit` is finished.
+    ///
+    /// `lock_held` is true when the caller already holds the directory lock
+    /// ([`WorkGraph::load_for_write`]). Recovery must not lock again: a
+    /// second `flock` on this directory in the same process waits until the
+    /// first times out. Readers pass false, and take the lock only when a
+    /// commit file is actually there.
+    fn open_recovered(dir: &Path, lock_held: bool) -> Result<Self, Absent> {
         match std::fs::metadata(dir) {
             Ok(meta) if !meta.is_dir() => return Err(Absent::NotDirectory(dir.to_path_buf())),
             Ok(_) => {}
@@ -2320,11 +2331,20 @@ impl WorkGraph {
             }
             Err(err) => return Err(Absent::Unreadable(dir.to_path_buf(), err.to_string())),
         }
+        // A crash can leave the new snapshot named only in `work.commit`,
+        // with no `work.bin` yet. Finish that before deciding the directory
+        // has no snapshot, or the next save writes over a commit it never
+        // loaded.
+        let recovered = if lock_held {
+            recover_commit_locked(dir)
+        } else {
+            recover_commit(dir)
+        };
+        if let Err(why) = recovered {
+            return Err(Absent::Unreadable(dir.to_path_buf(), why));
+        }
         if !dir.join(crate::snap::SNAP_BIN).is_file() {
             return Err(Absent::NoSnapshot(dir.to_path_buf()));
-        }
-        if let Err(why) = recover_commit(dir) {
-            return Err(Absent::Unreadable(dir.to_path_buf(), why));
         }
         match crate::snap::read_bin(dir) {
             Ok((next_seq, mint_seq, nodes)) => {
@@ -2396,7 +2416,8 @@ impl WorkGraph {
     ///
     /// [`Absent::Unreadable`] when `work.bin` exists and does not parse.
     pub fn load_for_write(dir: &Path) -> Result<Self, Absent> {
-        match Self::open_dir(dir) {
+        // The caller holds the directory lock from load through save.
+        match Self::open_recovered(dir, true) {
             Ok(graph) => Ok(graph),
             Err(Absent::NoDirectory(_) | Absent::NoSnapshot(_)) => Ok(Self {
                 pruned_path: Some(dir.join(PRUNED_FILE)),
@@ -2410,10 +2431,12 @@ impl WorkGraph {
     /// read. A writer wants [`WorkGraph::load_for_write`], a reader
     /// [`WorkGraph::open_dir`].
     pub fn load_dir(dir: &Path) -> Self {
-        // A half-applied commit is finished before the read. A commit that
-        // cannot be finished, or a schedule that does not parse, is an empty
-        // graph: treating a corrupt sidecar as "every weight is 1" is how a
-        // later save deletes the weights.
+        // A half-applied commit is finished before the read. When a commit
+        // file is present that finish takes the directory lock; a quiet
+        // directory does not. A commit that cannot be finished, or a
+        // schedule that does not parse, is an empty graph: treating a
+        // corrupt sidecar as "every weight is 1" is how a later save
+        // deletes the weights.
         if recover_commit(dir).is_err() {
             return Self::default();
         }
@@ -2432,12 +2455,13 @@ impl WorkGraph {
     /// `$dir/schedule.tsv` for non-default scheduling fields, then the nodes
     /// prune dropped onto `pruned.log`.
     pub fn save_dir(&self, dir: &Path) -> Result<(), String> {
-        // Finish a commit a crash left behind before staging a new one, or
-        // the new commit file would orphan the previous temp snapshot.
-        recover_commit(dir)?;
+        // The caller holds the directory lock. Finish a commit a crash left
+        // behind before staging a new one, or the new commit file would
+        // orphan the previous temp snapshot. Do not lock again here.
+        recover_commit_locked(dir)?;
         remove_staged_temps(dir);
         self.publish_snapshot(dir)?;
-        recover_commit(dir)?;
+        recover_commit_locked(dir)?;
         if !self.dropped.is_empty() {
             // Best effort: a list that is lost or behind only makes a dropped
             // node answer as one never seen, which is no reason to fail a
@@ -2448,9 +2472,9 @@ impl WorkGraph {
     }
 
     /// Stage `work.bin` and `schedule.tsv` and publish `work.commit` without
-    /// renaming either into place. The next [`recover_commit`] (including the
-    /// one [`WorkGraph::save_dir`] runs, and the one a later open runs after
-    /// a crash) applies both names or neither.
+    /// renaming either into place. The next [`recover_commit_locked`] (the
+    /// one [`WorkGraph::save_dir`] runs, and the one a later
+    /// [`recover_commit`] runs after a crash) applies both names or neither.
     fn publish_snapshot(&self, dir: &Path) -> Result<(), String> {
         let bin_tmp = crate::snap::write_bin_tmp(dir, self.next_seq, self.mint_seq, &self.list())?;
         let sched = match self.stage_schedule(dir) {
@@ -2472,9 +2496,9 @@ impl WorkGraph {
 
     /// Stage `$dir/schedule.tsv`. Non-default `weight` or `resources` are
     /// written to a temp file. Defaults delete a stale sidecar. Neither
-    /// rename happens until [`recover_commit`], so `work.bin` and the sidecar
-    /// move together. The snapshot bytes stay the ones earlier releases wrote
-    /// when every weight and resource is the default.
+    /// rename happens until [`recover_commit_locked`], so `work.bin` and
+    /// the sidecar move together. The snapshot bytes stay the ones earlier
+    /// releases wrote when every weight and resource is the default.
     fn stage_schedule(&self, dir: &Path) -> Result<SchedStage, String> {
         use std::io::Write;
         let path = dir.join(SCHEDULE_FILE);
@@ -2736,10 +2760,38 @@ fn publish_commit(dir: &Path, bin_tmp: &Path, sched: &SchedStage) -> Result<(), 
 
 static SNAP_COMMIT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Apply `work.commit` if a crash left one. Renames are idempotent: a temp
-/// name that is already gone was applied, and removing a missing sidecar is
-/// success. The commit file stays until both names have been applied.
+/// Apply `work.commit` if a crash left one.
+///
+/// No commit file means there is nothing to finish, and that check does not
+/// take the directory lock: a reader of a quiet graph should not queue
+/// behind a writer. A commit file is finished only while this call holds
+/// the lock, and it is read again after the lock is taken, so a writer that
+/// already applied it leaves this call with nothing to do.
 fn recover_commit(dir: &Path) -> Result<(), String> {
+    if !commit_pending(dir)? {
+        return Ok(());
+    }
+    let _lock = crate::lock::lock_dir(dir)?;
+    recover_commit_locked(dir)
+}
+
+fn commit_pending(dir: &Path) -> Result<bool, String> {
+    match std::fs::metadata(dir.join(COMMIT_FILE)) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(format!("{COMMIT_FILE}: not a file")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("{COMMIT_FILE}: {err}")),
+    }
+}
+
+/// Finish `work.commit` for a caller that already holds the directory lock.
+///
+/// Renames are idempotent: a temp name that is already gone was applied,
+/// and removing a missing sidecar is success. The commit file stays until
+/// both names have been applied. A commit file that is already gone, or
+/// that disappears once the renames have landed, is a save that committed.
+/// `NotFound` from the final unlink is success, not a failed write.
+pub(crate) fn recover_commit_locked(dir: &Path) -> Result<(), String> {
     let path = dir.join(COMMIT_FILE);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -2755,8 +2807,20 @@ fn recover_commit(dir: &Path) -> Result<(), String> {
     let sched = commit_field(lines.next(), "sched")?;
     apply_sched(dir, &sched)?;
     apply_rename(dir, &bin, crate::snap::SNAP_BIN)?;
-    std::fs::remove_file(&path).map_err(|e| format!("{COMMIT_FILE}: {e}"))?;
+    // Re-check under the lock the caller holds. Another recover may have
+    // unlinked the record after this call applied the same renames.
+    if path.exists() {
+        remove_commit_file(&path)?;
+    }
     sync_parent_dir(dir).map_err(|e| format!("{COMMIT_FILE}: {e}"))
+}
+
+fn remove_commit_file(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("{COMMIT_FILE}: {err}")),
+    }
 }
 
 fn commit_field(line: Option<&str>, key: &str) -> Result<String, String> {
@@ -4311,6 +4375,94 @@ mod tests {
             std::fs::read(dir.join(crate::snap::SNAP_BIN)).unwrap(),
             snap
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Several readers can finish one crashed commit. The reader that loses
+    /// the unlink must not report a failed save: the snapshot is already
+    /// committed. A writer that already holds the directory lock recovers
+    /// and saves without locking a second time.
+    #[test]
+    fn concurrent_readers_finish_one_commit_and_a_missing_unlink_is_success() {
+        let dir = std::env::temp_dir().join(format!("claimdag-commit-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut g = WorkGraph::default();
+        let a = id(1);
+        upsert_ready(&mut g, a, "before");
+        g.save_dir(&dir).unwrap();
+        g.upsert(
+            a,
+            WorkFields {
+                kind: WorkKind::Unset,
+                status: WorkStatus::Ready,
+                role: WorkRole::Unset,
+                parent: WorkId::ZERO,
+                actor: id(9),
+                summary: "after",
+            },
+        )
+        .unwrap();
+        g.publish_snapshot(&dir).unwrap();
+        assert!(dir.join(COMMIT_FILE).is_file());
+
+        let mut threads = Vec::new();
+        for n in 0..8 {
+            let path = dir.clone();
+            threads.push(std::thread::spawn(move || {
+                if n % 2 == 0 {
+                    WorkGraph::open_dir(&path)
+                        .map(|loaded| loaded.get(a).unwrap().summary.clone())
+                        .map_err(|err| err.to_string())
+                } else {
+                    recover_commit(&path)?;
+                    WorkGraph::load_dir(&path)
+                        .get(a)
+                        .map(|node| node.summary.clone())
+                        .ok_or_else(|| "load_dir dropped the committed node".to_string())
+                }
+            }));
+        }
+        for thread in threads {
+            let summary = thread.join().unwrap().unwrap();
+            assert_eq!(summary, "after");
+        }
+        assert!(!dir.join(COMMIT_FILE).exists());
+        let snap = std::fs::read(dir.join(crate::snap::SNAP_BIN)).unwrap();
+
+        // The record is already gone. Finishing again, and unlinking a
+        // commit file that is not there, are both success.
+        recover_commit(&dir).unwrap();
+        recover_commit_locked(&dir).unwrap();
+        remove_commit_file(&dir.join(COMMIT_FILE)).unwrap();
+        assert_eq!(
+            std::fs::read(dir.join(crate::snap::SNAP_BIN)).unwrap(),
+            snap
+        );
+
+        // Plant the commit and delete it after the renames, which is the
+        // lost unlink. The locked finish must still succeed.
+        g.publish_snapshot(&dir).unwrap();
+        let pending = dir.join(COMMIT_FILE);
+        let text = std::fs::read_to_string(&pending).unwrap();
+        let bin = text
+            .lines()
+            .find_map(|line| line.strip_prefix("bin "))
+            .unwrap();
+        apply_rename(&dir, bin, crate::snap::SNAP_BIN).unwrap();
+        std::fs::remove_file(&pending).unwrap();
+        recover_commit_locked(&dir).unwrap();
+        remove_commit_file(&pending).unwrap();
+        assert!(!pending.exists());
+
+        g.publish_snapshot(&dir).unwrap();
+        {
+            let _lock = crate::lock::lock_dir(&dir).unwrap();
+            let loaded = WorkGraph::load_for_write(&dir).unwrap();
+            assert_eq!(loaded.get(a).unwrap().summary, "after");
+            assert!(!dir.join(COMMIT_FILE).exists());
+            loaded.save_dir(&dir).unwrap();
+            assert!(!dir.join(COMMIT_FILE).exists());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

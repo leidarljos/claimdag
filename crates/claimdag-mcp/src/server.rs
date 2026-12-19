@@ -18,6 +18,7 @@ use crate::args::*;
 
 const PRUNED_LOG: &str = "pruned.log";
 const SCHEDULE_TSV: &str = claimdag::SCHEDULE_FILE;
+const COMMIT_FILE: &str = "work.commit";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileStamp {
@@ -63,21 +64,26 @@ impl FileStamp {
     }
 }
 
-fn stat_graph_files(dir: &Path) -> Option<(FileStamp, Option<FileStamp>, Option<FileStamp>)> {
-    let snap_meta = std::fs::metadata(dir.join(claimdag::SNAP_BIN)).ok()?;
-    if !snap_meta.is_file() {
-        return None;
-    }
-    let snap = FileStamp::from_metadata(&snap_meta);
-    let pruned = std::fs::metadata(dir.join(PRUNED_LOG))
+fn stat_one(dir: &Path, name: &str) -> Option<FileStamp> {
+    std::fs::metadata(dir.join(name))
         .ok()
         .filter(std::fs::Metadata::is_file)
-        .map(|meta| FileStamp::from_metadata(&meta));
-    let schedule = std::fs::metadata(dir.join(SCHEDULE_TSV))
-        .ok()
-        .filter(std::fs::Metadata::is_file)
-        .map(|meta| FileStamp::from_metadata(&meta));
-    Some((snap, pruned, schedule))
+        .map(|meta| FileStamp::from_metadata(&meta))
+}
+
+fn stat_graph_files(
+    dir: &Path,
+) -> Option<(
+    FileStamp,
+    Option<FileStamp>,
+    Option<FileStamp>,
+    Option<FileStamp>,
+)> {
+    let snap = stat_one(dir, claimdag::SNAP_BIN)?;
+    let pruned = stat_one(dir, PRUNED_LOG);
+    let schedule = stat_one(dir, SCHEDULE_TSV);
+    let commit = stat_one(dir, COMMIT_FILE);
+    Some((snap, pruned, schedule, commit))
 }
 
 struct CachedGraph {
@@ -85,6 +91,9 @@ struct CachedGraph {
     snap: FileStamp,
     pruned: Option<FileStamp>,
     schedule: Option<FileStamp>,
+    /// Pending crash commit. Absent and present are different stamps, so a
+    /// `work.commit` that appears beside an unchanged `work.bin` misses.
+    commit: Option<FileStamp>,
     graph: Arc<WorkGraph>,
 }
 
@@ -94,7 +103,8 @@ pub struct ClaimdagServer {
     /// A named directory stays fixed. `None` means the defaults, which
     /// `dir` resolves again on each call.
     dir: Option<PathBuf>,
-    /// Resident snapshot validated by `(dir, work.bin stamp, pruned.log stamp)`.
+    /// Resident snapshot validated by directory plus `work.bin`, `pruned.log`,
+    /// `schedule.tsv`, and `work.commit` stamps.
     cache: Arc<RwLock<Option<CachedGraph>>>,
 }
 
@@ -443,6 +453,7 @@ impl ClaimdagServer {
         snap: FileStamp,
         pruned: Option<FileStamp>,
         schedule: Option<FileStamp>,
+        commit: Option<FileStamp>,
         graph: Arc<WorkGraph>,
     ) {
         let mut guard = self
@@ -454,6 +465,7 @@ impl ClaimdagServer {
             snap,
             pruned,
             schedule,
+            commit,
             graph,
         });
     }
@@ -474,18 +486,13 @@ impl ClaimdagServer {
     /// claimable", because those are opposite answers: one is a quiet seat and
     /// the other is a caller pointed at the wrong place.
     ///
-    /// Reuses a resident `Arc<WorkGraph>` when `work.bin`, `pruned.log`, and
-    /// `schedule.tsv` metadata `(len, mtime, dev, ino)` and directory path are
-    /// unchanged.
+    /// Reuses a resident `Arc<WorkGraph>` when `work.bin`, `pruned.log`,
+    /// `schedule.tsv`, and `work.commit` metadata `(len, mtime, dev, ino)`
+    /// and the directory path are unchanged. A pending `work.commit` misses
+    /// even when `work.bin` has not moved yet.
     fn reading(&self) -> Result<Arc<WorkGraph>, Fail> {
         let dir = self.dir();
-        let Some((snap, pruned, schedule)) = stat_graph_files(&dir) else {
-            self.invalidate_cache(&dir);
-            return WorkGraph::open_dir(&dir)
-                .map(Arc::new)
-                .map_err(|absent: Absent| bad(absent.to_string()));
-        };
-        {
+        if let Some((snap, pruned, schedule, commit)) = stat_graph_files(&dir) {
             let guard = self
                 .cache
                 .read()
@@ -495,6 +502,7 @@ impl ClaimdagServer {
                     && entry.snap == snap
                     && entry.pruned == pruned
                     && entry.schedule == schedule
+                    && entry.commit == commit
             }) {
                 return Ok(Arc::clone(&entry.graph));
             }
@@ -506,7 +514,14 @@ impl ClaimdagServer {
                 return Err(bad(absent.to_string()));
             }
         };
-        self.update_cache(dir, snap, pruned, schedule, Arc::clone(&graph));
+        // `open_dir` applies a pending commit, so the stamp taken above can
+        // name a `work.commit` and a `work.bin` that recovery just replaced.
+        match stat_graph_files(&dir) {
+            Some((snap, pruned, schedule, commit)) => {
+                self.update_cache(dir, snap, pruned, schedule, commit, Arc::clone(&graph));
+            }
+            None => self.invalidate_cache(&dir),
+        }
         Ok(graph)
     }
 
@@ -559,12 +574,13 @@ impl ClaimdagServer {
         }
         let graph = Arc::new(graph);
         match stat_graph_files(dir) {
-            Some((snap, pruned, schedule)) => {
+            Some((snap, pruned, schedule, commit)) => {
                 self.update_cache(
                     dir.to_path_buf(),
                     snap,
                     pruned,
                     schedule,
+                    commit,
                     Arc::clone(&graph),
                 );
             }
@@ -1923,6 +1939,50 @@ mod tests {
         let extra_node = g6.get(extra).expect("extra node");
         assert_eq!(extra_node.weight, 7);
         assert_eq!(extra_node.resources, vec!["crates/core"]);
+
+        // A pending work.commit invalidates the cache even when work.bin is untouched.
+        let side = tempfile::tempdir().expect("side dir");
+        let mut pending = WorkGraph::load_dir(dir.path());
+        let extra_commit = pending
+            .upsert(
+                WorkId::ZERO,
+                WorkFields {
+                    kind: WorkKind::Task,
+                    status: WorkStatus::Ready,
+                    role: WorkRole::Implementor,
+                    parent: WorkId::ZERO,
+                    actor: WorkId { hi: 1, lo: 1 },
+                    summary: "committed after crash",
+                },
+            )
+            .expect("upsert pending node");
+        pending.save_dir(side.path()).expect("save side snapshot");
+        let temp_name = "work.bin.pending.tmp";
+        std::fs::copy(
+            side.path().join(claimdag::SNAP_BIN),
+            dir.path().join(temp_name),
+        )
+        .expect("stage temp snapshot");
+        std::fs::write(
+            dir.path().join(COMMIT_FILE),
+            format!("claimdag-commit/v1\nbin {temp_name}\nsched =keep\n"),
+        )
+        .expect("stage work.commit");
+        let g7 = server.reading().expect("read through pending commit");
+        assert!(
+            !Arc::ptr_eq(&g6, &g7),
+            "pending work.commit must invalidate the warm cache"
+        );
+        assert!(
+            g7.get(extra_commit).is_some(),
+            "recovered work.commit must be visible"
+        );
+        assert!(!dir.path().join(COMMIT_FILE).exists());
+        let g8 = server.reading().expect("read after commit recovered");
+        assert!(
+            Arc::ptr_eq(&g7, &g8),
+            "recovered snapshot should warm the cache again"
+        );
 
         // Removing work.bin invalidates cache and returns an Absent refusal.
         std::fs::remove_file(dir.path().join(claimdag::SNAP_BIN)).expect("remove work.bin");

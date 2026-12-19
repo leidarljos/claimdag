@@ -221,6 +221,10 @@ impl Located {
             crate::label::emit(to, &line);
         }
         let _to = crate::lock::lock_dir(to)?;
+        // A crash after publish and before recover leaves the new snapshot
+        // in `work.commit`. Finish it under the lock already held, or the
+        // move copies the previous `work.bin` and the new one stays behind.
+        crate::graph::recover_commit_locked(from)?;
         // Another seat may have moved it, or started a graph there, while
         // this one waited for the locks.
         if !from.join(SNAP_BIN).is_file() || to.join(SNAP_BIN).exists() {
@@ -681,6 +685,70 @@ mod tests {
             .mode();
         assert_eq!(mode & 0o777, 0o700);
         assert_eq!(after.move_graph(), Ok(None));
+    }
+
+    /// A crash between publish and `--move` leaves the new snapshot in
+    /// `work.commit`. The move recovers it under the source lock, so the
+    /// destination gets that snapshot and the old directory does not keep it.
+    #[test]
+    fn a_pending_commit_is_recovered_before_the_graph_is_moved() {
+        use crate::{WorkFields, WorkGraph, WorkId, WorkKind, WorkRole, WorkStatus};
+        let host = Host::new("move-commit");
+        let from = host.dir("old");
+        let mut graph = WorkGraph::default();
+        graph
+            .upsert(
+                WorkId::ZERO,
+                WorkFields {
+                    kind: WorkKind::Task,
+                    status: WorkStatus::Ready,
+                    role: WorkRole::Unset,
+                    parent: WorkId::ZERO,
+                    actor: WorkId { hi: 1, lo: 1 },
+                    summary: "before",
+                },
+            )
+            .unwrap();
+        graph.save_dir(&from).unwrap();
+        let stale = std::fs::read(from.join(SNAP_BIN)).unwrap();
+        let side = host.root.join("side");
+        let mut next = WorkGraph::load_dir(&from);
+        next.upsert(
+            WorkId::ZERO,
+            WorkFields {
+                kind: WorkKind::Task,
+                status: WorkStatus::Ready,
+                role: WorkRole::Unset,
+                parent: WorkId::ZERO,
+                actor: WorkId { hi: 1, lo: 1 },
+                summary: "after",
+            },
+        )
+        .unwrap();
+        next.save_dir(&side).unwrap();
+        let committed = std::fs::read(side.join(SNAP_BIN)).unwrap();
+        assert_ne!(committed, stale);
+        let temp_name = "work.bin.crash.tmp";
+        std::fs::copy(side.join(SNAP_BIN), from.join(temp_name)).unwrap();
+        std::fs::write(
+            from.join("work.commit"),
+            format!("claimdag-commit/v1\nbin {temp_name}\nsched =keep\n"),
+        )
+        .unwrap();
+        let located = locate_from(None, None, host.env(false, euid()));
+        assert_eq!(located.dir(), from);
+        assert_eq!(
+            located.move_graph(),
+            Ok(Some((from.clone(), host.dir("state"))))
+        );
+        assert_eq!(
+            std::fs::read(host.dir("state").join(SNAP_BIN)).unwrap(),
+            committed
+        );
+        assert!(!from.join(SNAP_BIN).exists());
+        assert!(!from.join(temp_name).exists());
+        assert!(!from.join("work.commit").exists());
+        assert!(!host.dir("state").join("work.commit").exists());
     }
 
     #[test]

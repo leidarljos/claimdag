@@ -9,7 +9,7 @@ network RPC surface in the library.
 
 | Version | Supported |
 | --- | --- |
-| 0.10.x | Yes |
+| 0.12.x | Yes |
 | main | Yes |
 | older | No |
 
