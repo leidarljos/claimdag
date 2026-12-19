@@ -255,6 +255,10 @@ pub struct ScheduleRow {
     pub redundant_edges: Vec<[String; 2]>,
     /// Per-node CPM schedule metrics sorted by `(wave, total_float, id)`.
     pub nodes: Vec<ScheduleNodeRow>,
+    /// Whether the active graph contains a dependency cycle.
+    pub has_cycle: bool,
+    /// Nodes on a dependency cycle (32-hex ids), sorted.
+    pub cycle_nodes: Vec<String>,
     /// K-worker conflict-clustered wave plan, populated when `workers` is passed.
     pub wave_plan: Option<WavePlanRow>,
 }
@@ -1127,44 +1131,41 @@ impl ClaimdagServer {
         let this = self.clone();
         run_blocking(move || {
             let graph = this.reading()?;
-            let rep = graph.schedule_report();
-            let wave_plan = workers.map(|k| {
-                let plan = graph.wave_plan(k, fence_active);
-                WavePlanRow {
-                    workers: plan.workers,
-                    fence_active: plan.fence_active,
-                    waves: plan
-                        .waves
-                        .into_iter()
-                        .map(|w| WaveRow {
-                            index: w.index,
-                            shards: w
-                                .shards
-                                .into_iter()
-                                .map(|s| ShardRow {
-                                    index: s.index,
-                                    items: s.items.into_iter().map(WorkId::to_hex).collect(),
-                                    scopes: s.scopes,
-                                    weight: s.weight,
-                                    critical: s.critical,
-                                    has_unscoped: s.has_unscoped,
-                                })
-                                .collect(),
-                            total_weight: w.total_weight,
-                            max_shard_weight: w.max_shard_weight,
-                        })
-                        .collect(),
-                    waits: plan
-                        .waits
-                        .into_iter()
-                        .map(|w| WaitRow {
-                            item: w.item.to_hex(),
-                            holders: w.holders.into_iter().map(WorkId::to_hex).collect(),
-                            shared: w.shared,
-                        })
-                        .collect(),
-                    unscoped: plan.unscoped.into_iter().map(WorkId::to_hex).collect(),
-                }
+            let (rep, plan) = graph.schedule_and_waves(workers, fence_active);
+            let wave_plan = plan.map(|plan| WavePlanRow {
+                workers: plan.workers,
+                fence_active: plan.fence_active,
+                waves: plan
+                    .waves
+                    .into_iter()
+                    .map(|w| WaveRow {
+                        index: w.index,
+                        shards: w
+                            .shards
+                            .into_iter()
+                            .map(|s| ShardRow {
+                                index: s.index,
+                                items: s.items.into_iter().map(WorkId::to_hex).collect(),
+                                scopes: s.scopes,
+                                weight: s.weight,
+                                critical: s.critical,
+                                has_unscoped: s.has_unscoped,
+                            })
+                            .collect(),
+                        total_weight: w.total_weight,
+                        max_shard_weight: w.max_shard_weight,
+                    })
+                    .collect(),
+                waits: plan
+                    .waits
+                    .into_iter()
+                    .map(|w| WaitRow {
+                        item: w.item.to_hex(),
+                        holders: w.holders.into_iter().map(WorkId::to_hex).collect(),
+                        shared: w.shared,
+                    })
+                    .collect(),
+                unscoped: plan.unscoped.into_iter().map(WorkId::to_hex).collect(),
             });
             Ok(Json::plain(ScheduleRow {
                 total_work: rep.total_work,
@@ -1198,6 +1199,8 @@ impl ClaimdagServer {
                         wave: n.wave,
                     })
                     .collect(),
+                has_cycle: rep.has_cycle,
+                cycle_nodes: rep.cycle_nodes.into_iter().map(WorkId::to_hex).collect(),
                 wave_plan,
             }))
         })
@@ -1322,6 +1325,63 @@ mod tests {
         };
         assert!(format!("{err:?}").contains("could not be read"), "{err:?}");
         assert_eq!(std::fs::read(&snapshot).unwrap(), torn);
+    }
+
+    /// A duplicate id or a schedule sidecar that does not parse is a refusal.
+    /// The bytes on disk stay the ones the call found.
+    #[tokio::test]
+    async fn a_bad_snapshot_or_schedule_refuses_the_claim() {
+        let (dir, server) = seat();
+        let node = work(dir.path(), "the work");
+        let snapshot = dir.path().join(claimdag::SNAP_BIN);
+        let whole = std::fs::read(&snapshot).unwrap();
+        std::fs::write(dir.path().join(claimdag::SCHEDULE_FILE), b"nope\n").unwrap();
+        let Err(err) = server
+            .claimdag_claim(Parameters(ClaimArgs {
+                id: node.to_hex(),
+                assignee: WorkId { hi: 7, lo: 7 }.to_hex(),
+                generation: None,
+            }))
+            .await
+        else {
+            panic!("claimed over a bad schedule");
+        };
+        assert!(format!("{err:?}").contains("unsupported format"), "{err:?}");
+        assert_eq!(std::fs::read(&snapshot).unwrap(), whole);
+
+        std::fs::remove_file(dir.path().join(claimdag::SCHEDULE_FILE)).unwrap();
+        let dup_node = claimdag::WorkNode {
+            id: WorkId { hi: 9, lo: 9 },
+            kind: WorkKind::Task,
+            status: WorkStatus::Ready,
+            role: WorkRole::Implementor,
+            assignee: WorkId::ZERO,
+            parent: WorkId::ZERO,
+            deps: Vec::new(),
+            dep_kinds: Vec::new(),
+            cas_gen: 1,
+            created_unix: 1,
+            updated_unix: 1,
+            finished_unix: 0,
+            summary: "dup".into(),
+            archived: false,
+            weight: 1,
+            resources: Vec::new(),
+        };
+        let dup = claimdag::encode_nodes_capnp(&[&dup_node, &dup_node]).unwrap();
+        std::fs::write(&snapshot, &dup).unwrap();
+        let Err(err) = server
+            .claimdag_claim(Parameters(ClaimArgs {
+                id: node.to_hex(),
+                assignee: WorkId { hi: 7, lo: 7 }.to_hex(),
+                generation: None,
+            }))
+            .await
+        else {
+            panic!("claimed over a duplicate snapshot");
+        };
+        assert!(format!("{err:?}").contains("duplicate id"), "{err:?}");
+        assert_eq!(std::fs::read(&snapshot).unwrap(), dup);
     }
 
     /// An agent's whole loop: find work, take it, keep the token, finish with

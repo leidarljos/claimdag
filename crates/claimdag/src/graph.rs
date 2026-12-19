@@ -729,6 +729,20 @@ impl WorkGraph {
         self.list_view(true, true)
     }
 
+    /// Active nodes (not terminal, not archived), sorted by id.
+    ///
+    /// Scheduling walks this set. [`WorkGraph::list`] also sorts every
+    /// finished node by timestamp, which a CPM pass would throw away.
+    pub(crate) fn active_nodes(&self) -> Vec<&WorkNode> {
+        let mut active: Vec<&WorkNode> = self
+            .nodes
+            .values()
+            .filter(|n| !n.archived && !n.status.is_terminal())
+            .collect();
+        active.sort_unstable_by_key(|n| n.id);
+        active
+    }
+
     /// Default live view hides terminal and archived nodes.
     pub fn list_view(&self, show_terminal: bool, show_archived: bool) -> Vec<&WorkNode> {
         let mut v: Vec<_> = self
@@ -1312,73 +1326,24 @@ impl WorkGraph {
     }
 
     /// Critical depth (longest chain of unfinished, unarchived work waiting
-    /// below `id`), matching `self.critical_depth().get(&id).copied().unwrap_or(0)`
-    /// without traversing unrelated components of the graph.
+    /// below `id`), the same number as
+    /// `self.critical_depth().get(&id).copied().unwrap_or(0)`.
+    ///
+    /// One CSR pass over the whole graph. A per-node walk that re-scans each
+    /// child's dependency list is quadratic on a dense graph, and a list of
+    /// rows would pay it once per row.
     #[must_use]
     pub fn critical_depth_of(&self, id: WorkId) -> u32 {
         if !self.nodes.contains_key(&id) {
             return 0;
         }
-        let Some(root_children) = self.rev_deps.get(&id) else {
-            return 0;
-        };
-        if root_children.is_empty() {
-            return 0;
-        }
-        // Iterative post-order DFS over blocking unfinished children only.
-        // state: 1 = visiting, 2 = done (with cached depth in `depths`).
-        let mut state: IdMap<u8> = IdMap::default();
-        let mut depths: IdMap<u32> = IdMap::default();
-        let mut stack: Vec<(WorkId, usize, u32)> = Vec::new();
-        state.insert(id, 1);
-        stack.push((id, 0, 0));
-        while let Some((u, edge_pos, best)) = stack.last_mut() {
-            let u_id = *u;
-            let children = self.rev_deps.get(&u_id).map_or(&[][..], Vec::as_slice);
-            if *edge_pos < children.len() {
-                let v = children[*edge_pos];
-                *edge_pos += 1;
-                let Some(v_node) = self.nodes.get(&v) else {
-                    continue;
-                };
-                if v_node.archived || v_node.status.is_terminal() {
-                    continue;
-                }
-                if !v_node.blocking().any(|dep| dep == u_id) {
-                    continue;
-                }
-                match state.get(&v).copied().unwrap_or(0) {
-                    2 => {
-                        let cand = 1 + depths.get(&v).copied().unwrap_or(0);
-                        if cand > *best {
-                            *best = cand;
-                        }
-                    }
-                    1 => {
-                        // Cycle in a corrupt file returns 0 for the child, so 1 + 0 = 1.
-                        if 1 > *best {
-                            *best = 1;
-                        }
-                    }
-                    _ => {
-                        state.insert(v, 1);
-                        stack.push((v, 0, 0));
-                    }
-                }
-            } else {
-                let final_depth = *best;
-                stack.pop();
-                depths.insert(u_id, final_depth);
-                state.insert(u_id, 2);
-                if let Some(parent) = stack.last_mut() {
-                    let cand = 1 + final_depth;
-                    if cand > parent.2 {
-                        parent.2 = cand;
-                    }
-                }
-            }
-        }
-        depths.get(&id).copied().unwrap_or(0)
+        let (nodes_vec, depths) = self.critical_depth_indexed();
+        nodes_vec
+            .iter()
+            .zip(depths)
+            .find(|(node, _)| node.id == id)
+            .map(|(_, depth)| depth)
+            .unwrap_or(0)
     }
 
     fn ready_view_keyed(&self) -> Vec<ReadyKey<'_>> {
@@ -1863,6 +1828,9 @@ impl WorkGraph {
                 holder
             };
             self.remove_active_claim(holder, id);
+            // A dependency reopened while this claim was held is not done.
+            // Ready is the status only when the deps still are.
+            self.recompute_ready(id);
             // The ledger records the holder that lost it rather than a
             // reclaiming actor, because there is no actor: the lease ran out.
             self.push_ledger(id, holder, "reclaim");
@@ -1937,6 +1905,7 @@ impl WorkGraph {
             (node.cas_gen, holder)
         };
         self.remove_active_claim(holder, id);
+        self.recompute_ready(id);
         let op = if forced { "release-forced" } else { "release" };
         self.push_ledger(id, holder, op);
         Ok((generation, holder))
@@ -1960,11 +1929,26 @@ impl WorkGraph {
         node.status = WorkStatus::Ready;
         node.assignee = WorkId::ZERO;
         node.archived = false;
+        node.finished_unix = 0;
         node.cas_gen = node.cas_gen.saturating_add(1);
         node.updated_unix = Self::now();
         let generation = node.cas_gen;
+        // The node is not done anymore. A child that became ready only
+        // because it was must go back to todo, and this node itself is ready
+        // only when its own deps are still done.
+        self.recompute_ready(id);
+        self.recompute_children(id);
         self.push_ledger(id, actor, "reopen");
         Ok(generation)
+    }
+
+    fn recompute_children(&mut self, id: WorkId) {
+        let Some(children) = self.rev_deps.get(&id).cloned() else {
+            return;
+        };
+        for child in children {
+            self.recompute_ready(child);
+        }
     }
 
     /// Move the lease forward. The generation stays: a renewal keeps the same
@@ -2339,11 +2323,15 @@ impl WorkGraph {
         if !dir.join(crate::snap::SNAP_BIN).is_file() {
             return Err(Absent::NoSnapshot(dir.to_path_buf()));
         }
+        if let Err(why) = recover_commit(dir) {
+            return Err(Absent::Unreadable(dir.to_path_buf(), why));
+        }
         match crate::snap::read_bin(dir) {
             Ok((next_seq, mint_seq, nodes)) => {
                 let schedule =
                     read_schedule(dir).map_err(|why| Absent::Unreadable(dir.to_path_buf(), why))?;
-                Ok(Self::from_loaded(dir, next_seq, mint_seq, nodes, schedule))
+                Self::from_loaded(dir, next_seq, mint_seq, nodes, schedule)
+                    .map_err(|why| Absent::Unreadable(dir.to_path_buf(), why))
             }
             Err(why) => Err(Absent::Unreadable(dir.to_path_buf(), why)),
         }
@@ -2355,9 +2343,15 @@ impl WorkGraph {
         mint_seq: u64,
         nodes: Vec<WorkNode>,
         mut schedule: IdMap<(u64, Vec<String>)>,
-    ) -> Self {
+    ) -> Result<Self, String> {
+        // The node cap is how many finished nodes prune drops. A graph of live
+        // work can sit above it, and that snapshot still has to load.
+        let mut seen = IdSet::with_capacity_and_hasher(nodes.len(), WorkIdBuildHasher);
         let mut map = HashMap::with_capacity_and_hasher(nodes.len(), WorkIdBuildHasher);
         for mut node in nodes {
+            if !seen.insert(node.id) {
+                return Err(format!("snapshot: duplicate id {}", node.id.to_hex()));
+            }
             if let Some((weight, resources)) = schedule.remove(&node.id) {
                 node.weight = weight.max(1);
                 node.resources = resources;
@@ -2377,7 +2371,7 @@ impl WorkGraph {
                 active_claims.entry(node.assignee).or_default().push(id);
             }
         }
-        Self {
+        Ok(Self {
             nodes: map,
             rev_deps,
             active_claims,
@@ -2388,7 +2382,7 @@ impl WorkGraph {
             pruned_log: std::sync::OnceLock::new(),
             dropped: Vec::new(),
             warnings: Vec::new(),
-        }
+        })
     }
 
     /// The graph a writer starts from: empty when the seat has none yet, and
@@ -2416,10 +2410,19 @@ impl WorkGraph {
     /// read. A writer wants [`WorkGraph::load_for_write`], a reader
     /// [`WorkGraph::open_dir`].
     pub fn load_dir(dir: &Path) -> Self {
+        // A half-applied commit is finished before the read. A commit that
+        // cannot be finished, or a schedule that does not parse, is an empty
+        // graph: treating a corrupt sidecar as "every weight is 1" is how a
+        // later save deletes the weights.
+        if recover_commit(dir).is_err() {
+            return Self::default();
+        }
         match crate::snap::read_bin(dir) {
             Ok((next_seq, mint_seq, nodes)) => {
-                let schedule = read_schedule(dir).unwrap_or_default();
-                Self::from_loaded(dir, next_seq, mint_seq, nodes, schedule)
+                let Ok(schedule) = read_schedule(dir) else {
+                    return Self::default();
+                };
+                Self::from_loaded(dir, next_seq, mint_seq, nodes, schedule).unwrap_or_default()
             }
             Err(_) => Self::default(),
         }
@@ -2429,8 +2432,12 @@ impl WorkGraph {
     /// `$dir/schedule.tsv` for non-default scheduling fields, then the nodes
     /// prune dropped onto `pruned.log`.
     pub fn save_dir(&self, dir: &Path) -> Result<(), String> {
-        crate::snap::write_bin(dir, self.next_seq, self.mint_seq, &self.list())?;
-        self.write_schedule(dir)?;
+        // Finish a commit a crash left behind before staging a new one, or
+        // the new commit file would orphan the previous temp snapshot.
+        recover_commit(dir)?;
+        remove_staged_temps(dir);
+        self.publish_snapshot(dir)?;
+        recover_commit(dir)?;
         if !self.dropped.is_empty() {
             // Best effort: a list that is lost or behind only makes a dropped
             // node answer as one never seen, which is no reason to fail a
@@ -2440,10 +2447,35 @@ impl WorkGraph {
         Ok(())
     }
 
-    /// Atomically write `$dir/schedule.tsv` when any node carries non-default
-    /// `weight` or `resources`, or remove any stale file when every node uses
-    /// defaults. Keeps `work.bin` byte-identical to earlier releases.
-    fn write_schedule(&self, dir: &Path) -> Result<(), String> {
+    /// Stage `work.bin` and `schedule.tsv` and publish `work.commit` without
+    /// renaming either into place. The next [`recover_commit`] (including the
+    /// one [`WorkGraph::save_dir`] runs, and the one a later open runs after
+    /// a crash) applies both names or neither.
+    fn publish_snapshot(&self, dir: &Path) -> Result<(), String> {
+        let bin_tmp = crate::snap::write_bin_tmp(dir, self.next_seq, self.mint_seq, &self.list())?;
+        let sched = match self.stage_schedule(dir) {
+            Ok(staged) => staged,
+            Err(err) => {
+                let _ = std::fs::remove_file(&bin_tmp);
+                return Err(err);
+            }
+        };
+        if let Err(err) = publish_commit(dir, &bin_tmp, &sched) {
+            let _ = std::fs::remove_file(&bin_tmp);
+            if let SchedStage::Replace(path) = sched {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Stage `$dir/schedule.tsv`. Non-default `weight` or `resources` are
+    /// written to a temp file. Defaults delete a stale sidecar. Neither
+    /// rename happens until [`recover_commit`], so `work.bin` and the sidecar
+    /// move together. The snapshot bytes stay the ones earlier releases wrote
+    /// when every weight and resource is the default.
+    fn stage_schedule(&self, dir: &Path) -> Result<SchedStage, String> {
         use std::io::Write;
         let path = dir.join(SCHEDULE_FILE);
         let mut entries: Vec<&WorkNode> = self
@@ -2452,14 +2484,12 @@ impl WorkGraph {
             .filter(|n| n.weight != 1 || !n.resources.is_empty())
             .collect();
         if entries.is_empty() {
-            match std::fs::remove_file(&path) {
-                Ok(()) => {
-                    sync_parent_dir(dir).map_err(|e| format!("{SCHEDULE_FILE}: {e}"))?;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("{SCHEDULE_FILE}: {e}")),
-            }
-            return Ok(());
+            return match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => Ok(SchedStage::Delete),
+                Ok(_) => Err(format!("{SCHEDULE_FILE}: not a file")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SchedStage::Keep),
+                Err(e) => Err(format!("{SCHEDULE_FILE}: {e}")),
+            };
         }
         entries.sort_unstable_by_key(|n| n.id);
         let mut out = String::new();
@@ -2482,14 +2512,13 @@ impl WorkGraph {
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(out.as_bytes())?;
             f.sync_all()?;
-            drop(f);
-            std::fs::rename(&tmp, &path)?;
-            sync_parent_dir(dir)
+            Ok(())
         })();
-        if write_res.is_err() {
+        if let Err(err) = write_res {
             let _ = std::fs::remove_file(&tmp);
+            return Err(format!("{SCHEDULE_FILE}: {err}"));
         }
-        write_res.map_err(|e| format!("{SCHEDULE_FILE}: {e}"))
+        Ok(SchedStage::Replace(tmp))
     }
 
     /// Append what this graph dropped, since a rewrite adds about 0.3 ms to
@@ -2633,13 +2662,153 @@ fn read_schedule(dir: &Path) -> Result<IdMap<(u64, Vec<String>)>, String> {
         let weight = weight_raw
             .parse::<u64>()
             .map_err(|_| format!("{SCHEDULE_FILE}:{line_no}: bad weight {weight_raw}"))?;
+        if weight == 0 {
+            return Err(format!(
+                "{SCHEDULE_FILE}:{line_no}: weight must be at least 1"
+            ));
+        }
+        if map.contains_key(&id) {
+            return Err(format!("{SCHEDULE_FILE}:{line_no}: duplicate id {id_hex}"));
+        }
         let mut raw_resources = Vec::new();
         for field in fields {
             raw_resources.push(unescape_tsv_field(field)?);
         }
-        map.insert(id, (weight.max(1), normalize_resources(raw_resources)));
+        map.insert(id, (weight, normalize_resources(raw_resources)));
     }
     Ok(map)
+}
+
+const COMMIT_FILE: &str = "work.commit";
+const COMMIT_MAGIC: &str = "claimdag-commit/v1";
+
+enum SchedStage {
+    Keep,
+    Delete,
+    Replace(PathBuf),
+}
+
+fn plain_file_name(path: &Path) -> Result<String, String> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("commit: bad temp name {}", path.display()))?;
+    check_commit_name(name)?;
+    Ok(name.to_string())
+}
+
+fn check_commit_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.contains('\n')
+    {
+        return Err(format!("commit: bad name {name}"));
+    }
+    Ok(())
+}
+
+fn publish_commit(dir: &Path, bin_tmp: &Path, sched: &SchedStage) -> Result<(), String> {
+    use std::io::Write;
+    let bin_name = plain_file_name(bin_tmp)?;
+    let sched_line = match sched {
+        SchedStage::Keep => "=keep".to_string(),
+        SchedStage::Delete => "=delete".to_string(),
+        SchedStage::Replace(path) => plain_file_name(path)?,
+    };
+    let body = format!("{COMMIT_MAGIC}\nbin {bin_name}\nsched {sched_line}\n");
+    let seq = SNAP_COMMIT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("{COMMIT_FILE}.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, dir.join(COMMIT_FILE))?;
+        sync_parent_dir(dir)
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res.map_err(|e| format!("{COMMIT_FILE}: {e}"))
+}
+
+static SNAP_COMMIT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Apply `work.commit` if a crash left one. Renames are idempotent: a temp
+/// name that is already gone was applied, and removing a missing sidecar is
+/// success. The commit file stays until both names have been applied.
+fn recover_commit(dir: &Path) -> Result<(), String> {
+    let path = dir.join(COMMIT_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("{COMMIT_FILE}: {err}")),
+    };
+    let mut lines = text.lines();
+    let magic = lines.next().unwrap_or("");
+    if magic != COMMIT_MAGIC {
+        return Err(format!("{COMMIT_FILE}: unsupported format {magic}"));
+    }
+    let bin = commit_field(lines.next(), "bin")?;
+    let sched = commit_field(lines.next(), "sched")?;
+    apply_sched(dir, &sched)?;
+    apply_rename(dir, &bin, crate::snap::SNAP_BIN)?;
+    std::fs::remove_file(&path).map_err(|e| format!("{COMMIT_FILE}: {e}"))?;
+    sync_parent_dir(dir).map_err(|e| format!("{COMMIT_FILE}: {e}"))
+}
+
+fn commit_field(line: Option<&str>, key: &str) -> Result<String, String> {
+    let Some(line) = line else {
+        return Err(format!("{COMMIT_FILE}: missing {key}"));
+    };
+    let prefix = format!("{key} ");
+    let Some(value) = line.strip_prefix(&prefix) else {
+        return Err(format!("{COMMIT_FILE}: missing {key}"));
+    };
+    if value.is_empty() {
+        return Err(format!("{COMMIT_FILE}: empty {key}"));
+    }
+    Ok(value.to_string())
+}
+
+fn apply_rename(dir: &Path, tmp_name: &str, dest_name: &str) -> Result<(), String> {
+    check_commit_name(tmp_name)?;
+    let tmp = dir.join(tmp_name);
+    if !tmp.exists() {
+        return Ok(());
+    }
+    std::fs::rename(&tmp, dir.join(dest_name)).map_err(|e| format!("{dest_name}: {e}"))
+}
+
+fn apply_sched(dir: &Path, spec: &str) -> Result<(), String> {
+    match spec {
+        "=keep" => Ok(()),
+        "=delete" => match std::fs::remove_file(dir.join(SCHEDULE_FILE)) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!("{SCHEDULE_FILE}: {err}")),
+        },
+        name => apply_rename(dir, name, SCHEDULE_FILE),
+    }
+}
+
+fn remove_staged_temps(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let staged = (name.starts_with("work.bin.")
+            || name.starts_with("schedule.tsv.")
+            || name.starts_with("work.commit."))
+            && name.ends_with(".tmp");
+        if staged {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3978,6 +4147,170 @@ mod tests {
             )
             .is_err());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reopen_demotes_dependents_and_release_does_not_leave_them_ready() {
+        let mut g = WorkGraph::default();
+        let a = id(1);
+        let b = id(2);
+        let holder = id(10);
+        upsert_ready(&mut g, a, "A");
+        g.upsert(
+            b,
+            WorkFields {
+                kind: WorkKind::Task,
+                status: WorkStatus::Todo,
+                role: WorkRole::Unset,
+                parent: WorkId::ZERO,
+                actor: holder,
+                summary: "B",
+            },
+        )
+        .unwrap();
+        g.link_dep(a, b, holder).unwrap();
+        g.claim(a, holder, None).unwrap();
+        g.complete(a, WorkStatus::Done, "done", holder, None)
+            .unwrap();
+        assert_eq!(g.get(b).unwrap().status, WorkStatus::Ready);
+        g.claim(b, holder, None).unwrap();
+        g.reopen(a, holder).unwrap();
+        assert_eq!(g.get(a).unwrap().status, WorkStatus::Ready);
+        assert_eq!(
+            g.get(b).unwrap().status,
+            WorkStatus::Claimed,
+            "a live claim stays held when its dependency is reopened"
+        );
+        g.release(b, holder).unwrap();
+        assert_eq!(g.get(b).unwrap().status, WorkStatus::Todo);
+        assert!(g.ready_view().iter().all(|n| n.id != b));
+        assert!(g.claim(b, holder, None).is_err());
+        g.claim(a, holder, None).unwrap();
+        g.complete(a, WorkStatus::Done, "again", holder, None)
+            .unwrap();
+        assert_eq!(g.get(b).unwrap().status, WorkStatus::Ready);
+        assert_indexes_consistent(&g);
+    }
+
+    #[test]
+    fn a_duplicate_snapshot_is_not_loaded_for_writing() {
+        let dir = std::env::temp_dir().join(format!("claimdag-dup-snap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let node = WorkNode {
+            id: id(1),
+            kind: WorkKind::Task,
+            status: WorkStatus::Ready,
+            role: WorkRole::Unset,
+            assignee: WorkId::ZERO,
+            parent: WorkId::ZERO,
+            deps: Vec::new(),
+            dep_kinds: Vec::new(),
+            cas_gen: 1,
+            created_unix: 1,
+            updated_unix: 1,
+            finished_unix: 0,
+            summary: "once".into(),
+            archived: false,
+            weight: 1,
+            resources: Vec::new(),
+        };
+        let bytes = crate::snap::encode_nodes_capnp(&[&node, &node]).unwrap();
+        let path = dir.join(crate::snap::SNAP_BIN);
+        std::fs::write(&path, &bytes).unwrap();
+        let err = WorkGraph::open_dir(&dir).unwrap_err();
+        assert!(err.to_string().contains("duplicate id"), "{err}");
+        assert!(WorkGraph::load_for_write(&dir).is_err());
+        assert!(WorkGraph::load_dir(&dir).list().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_corrupt_schedule_sidecar_does_not_become_default_weights() {
+        let dir = std::env::temp_dir().join(format!("claimdag-bad-sched-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut g = WorkGraph::default();
+        let a = id(1);
+        g.upsert_with_schedule(
+            a,
+            WorkFields {
+                kind: WorkKind::Task,
+                status: WorkStatus::Ready,
+                role: WorkRole::Unset,
+                parent: WorkId::ZERO,
+                actor: id(9),
+                summary: "weighted",
+            },
+            Some(5),
+            Some(vec!["path:crates/a".into()]),
+        )
+        .unwrap();
+        g.save_dir(&dir).unwrap();
+        let snap = std::fs::read(dir.join(crate::snap::SNAP_BIN)).unwrap();
+        std::fs::write(dir.join(SCHEDULE_FILE), b"not-a-schedule\n").unwrap();
+        let err = WorkGraph::open_dir(&dir).unwrap_err();
+        assert!(err.to_string().contains("unsupported format"), "{err}");
+        assert!(WorkGraph::load_for_write(&dir).is_err());
+        assert!(WorkGraph::load_dir(&dir).get(a).is_none());
+        assert_eq!(
+            std::fs::read(dir.join(crate::snap::SNAP_BIN)).unwrap(),
+            snap
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_crashed_commit_is_finished_on_the_next_open() {
+        let dir = std::env::temp_dir().join(format!("claimdag-commit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut g = WorkGraph::default();
+        let a = id(1);
+        upsert_ready(&mut g, a, "before");
+        g.save_dir(&dir).unwrap();
+        let before = crate::snap::read_bin(&dir).unwrap();
+        g.upsert(
+            a,
+            WorkFields {
+                kind: WorkKind::Unset,
+                status: WorkStatus::Ready,
+                role: WorkRole::Unset,
+                parent: WorkId::ZERO,
+                actor: id(9),
+                summary: "after",
+            },
+        )
+        .unwrap();
+        g.set_weight(a, 4, id(9)).unwrap();
+        g.publish_snapshot(&dir).unwrap();
+        let still = crate::snap::read_bin(&dir).unwrap();
+        assert_eq!(still.2[0].summary, before.2[0].summary);
+        assert!(!dir.join(SCHEDULE_FILE).is_file());
+        assert!(dir.join(COMMIT_FILE).is_file());
+        let loaded = WorkGraph::open_dir(&dir).unwrap();
+        assert_eq!(loaded.get(a).unwrap().summary, "after");
+        assert_eq!(loaded.get(a).unwrap().weight, 4);
+        assert!(!dir.join(COMMIT_FILE).exists());
+        assert!(dir.join(SCHEDULE_FILE).is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_garbage_commit_file_refuses_the_open_and_keeps_the_snapshot() {
+        let dir = std::env::temp_dir().join(format!("claimdag-bad-commit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut g = WorkGraph::default();
+        upsert_ready(&mut g, id(1), "kept");
+        g.save_dir(&dir).unwrap();
+        let snap = std::fs::read(dir.join(crate::snap::SNAP_BIN)).unwrap();
+        std::fs::write(dir.join(COMMIT_FILE), b"garbage\n").unwrap();
+        let err = WorkGraph::open_dir(&dir).unwrap_err();
+        assert!(err.to_string().contains("unsupported format"), "{err}");
+        assert_eq!(
+            std::fs::read(dir.join(crate::snap::SNAP_BIN)).unwrap(),
+            snap
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -504,7 +504,7 @@ fn eight_workers_claiming_next_at_once_take_eight_nodes() {
                 let dir = &dir;
                 s.spawn(move || {
                     let _lock = claimdag::lock_dir(dir).expect("lock");
-                    let mut graph = WorkGraph::load_dir(dir);
+                    let mut graph = WorkGraph::load_for_write(dir).expect("load");
                     let (node, _) = graph
                         .claim_next(actor(n), WorkRole::Implementor, 1)
                         .expect("claim next");

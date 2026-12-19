@@ -17,6 +17,13 @@ use std::time::{Duration, Instant};
 /// call a second instead of stalling every seat behind it.
 const WAIT: Duration = Duration::from_secs(1);
 
+/// Upper bound for a waiter even while the holder record keeps changing.
+/// One stuck holder still fails at [`WAIT`]. A live queue of claim, release
+/// and complete calls rewrites the record on every acquire, which resets
+/// that one-holder clock, and this cap is what stops the reset from waiting
+/// forever.
+const QUEUE_CAP: Duration = Duration::from_secs(30);
+
 /// Initial and ceiling backoff sleeps for contended `flock` retries
 /// (Mellor-Crummey & Scott, TOCS 1991, doi:10.1145/103727.103729): exponential
 /// backoff (`1ms -> 2ms -> 4ms -> 8ms -> 15ms` capped) with per-attempt jitter
@@ -27,6 +34,43 @@ const RETRY_MAX_US: u64 = 15_000;
 const RETRY: Duration = Duration::from_millis(1);
 
 static BACKOFF_SEED: AtomicU64 = AtomicU64::new(1);
+static LOCK_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Pid and generation written into the lock file. The generation moves on
+/// every acquire, including two acquires in one process, so a waiter can
+/// tell a live queue from one holder that never lets go.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HoldMark {
+    pid: Option<u32>,
+    gen: Option<u64>,
+}
+
+fn read_hold(path: &Path) -> HoldMark {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let mut lines = text.lines();
+    let pid = lines
+        .next()
+        .and_then(|line| line.trim().parse::<u32>().ok());
+    let gen = lines
+        .next()
+        .and_then(|line| line.trim().parse::<u64>().ok());
+    HoldMark { pid, gen }
+}
+
+fn pid_alive(pid: u32) -> bool {
+    let Ok(raw) = i32::try_from(pid) else {
+        return false;
+    };
+    if raw <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 does not deliver a signal; it only checks the pid.
+    let rc = unsafe { libc::kill(raw, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
 
 fn next_backoff(backoff_us: u64, rng: &mut u64) -> (u64, u64) {
     *rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -84,6 +128,8 @@ pub fn lock_dir(dir: &Path) -> Result<Lock, String> {
         .fetch_add(1, Ordering::Relaxed)
         .wrapping_mul(0x9e37_79b9_7f4a_7c15)
         ^ u64::from(std::process::id()).wrapping_mul(0x517c_c1b7_2722_0a95);
+    let mut mark = read_hold(&path);
+    let mut progress = started;
     // SAFETY: flock on a descriptor this function owns, then the Lock does.
     while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let err = std::io::Error::last_os_error();
@@ -93,39 +139,65 @@ pub fn lock_dir(dir: &Path) -> Result<Lock, String> {
         if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
             return Err(format!("{}: {err}", path.display()));
         }
-        let elapsed = started.elapsed();
-        if elapsed >= WAIT {
+        let seen = read_hold(&path);
+        if seen != mark {
+            mark = seen;
+            progress = Instant::now();
+        }
+        let same_holder = progress.elapsed();
+        if same_holder >= WAIT {
             return Err(held(&path));
         }
+        if started.elapsed() >= QUEUE_CAP {
+            return Err(queue_busy(&path, mark));
+        }
         let (sleep_us, next_us) = next_backoff(backoff_us, &mut rng);
-        let sleep = Duration::from_micros(sleep_us).min(WAIT.saturating_sub(elapsed));
+        let sleep = Duration::from_micros(sleep_us).min(WAIT.saturating_sub(same_holder));
         std::thread::sleep(sleep);
         backoff_us = next_us;
     }
     // The pid only names the holder to a waiter: the lock is held whether or
-    // not it was written.
-    let pid = format!("{}\n", std::process::id());
+    // not it was written. The generation is how the next waiter tells this
+    // acquire from the previous one in the same process.
+    let gen = LOCK_GEN.fetch_add(1, Ordering::Relaxed);
+    let record = format!("{}\n{gen}\n", std::process::id());
     let _ = file
         .set_len(0)
-        .and_then(|()| file.write_all_at(pid.as_bytes(), 0));
+        .and_then(|()| file.write_all_at(record.as_bytes(), 0));
     Ok(Lock { file })
 }
 
 /// The failure for a lock still held when the wait runs out: the pid the
 /// holder wrote, and what lets the lock go.
 fn held(path: &Path) -> String {
-    let pid = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok());
-    match pid {
-        Some(pid) => format!(
+    match read_hold(path).pid {
+        Some(pid) if pid_alive(pid) => format!(
             "{}: held by pid {pid} past the {WAIT:?} wait; the lock goes when it finishes: \
              kill -CONT {pid} if it is stopped, kill {pid} to end it",
+            path.display()
+        ),
+        Some(pid) => format!(
+            "{}: held past the {WAIT:?} wait; recorded pid {pid} is not running. \
+             The lock is still held by a process that inherited it; it goes when that process exits",
             path.display()
         ),
         None => format!(
             "{}: held past the {WAIT:?} wait by a process that wrote no pid; \
              the lock goes when that process exits",
+            path.display()
+        ),
+    }
+}
+
+fn queue_busy(path: &Path, mark: HoldMark) -> String {
+    match mark.pid {
+        Some(pid) => format!(
+            "{}: still busy after {QUEUE_CAP:?}; holders kept changing (last pid {pid}), \
+             so this was not one stuck process",
+            path.display()
+        ),
+        None => format!(
+            "{}: still busy after {QUEUE_CAP:?}; the holder record kept changing and named no pid",
             path.display()
         ),
     }
@@ -393,6 +465,55 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&again.stderr)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One holder that never rewrites the record fails the wait. A holder
+    /// that stays and rewrites the generation is a live queue: the waiter
+    /// stays past one wait and takes the lock when that holder drops it.
+    #[test]
+    fn a_live_queue_is_not_reported_as_a_stuck_holder() {
+        let dir = std::env::temp_dir().join(format!("claimdag-queue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let held = lock_dir(&dir).unwrap();
+        let lock_path = dir.join("lock");
+        let dir2 = dir.clone();
+        let started = Instant::now();
+        let waiter = std::thread::spawn(move || lock_dir(&dir2));
+        let pid = std::process::id();
+        for gen in 1..13 {
+            // Truncate in place so the flock stays on this inode. A rename
+            // would leave the waiter blocked on the unlinked file.
+            std::fs::write(&lock_path, format!("{pid}\n{gen}\n")).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        drop(held);
+        let got = waiter.join().unwrap();
+        let elapsed = started.elapsed();
+        if let Err(err) = &got {
+            panic!("{err}");
+        }
+        assert!(
+            elapsed >= Duration::from_millis(1100) && elapsed < QUEUE_CAP,
+            "{elapsed:?}"
+        );
+        drop(got);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A recorded pid that is already gone is not a process to signal.
+    #[test]
+    fn a_dead_recorded_pid_is_not_a_kill_target() {
+        let dir = std::env::temp_dir().join(format!("claimdag-deadpid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lock");
+        let pid = 2_000_000_000u32;
+        assert!(!pid_alive(pid), "the fixture pid is running");
+        std::fs::write(&path, format!("{pid}\n1\n")).unwrap();
+        let msg = held(&path);
+        assert!(msg.contains("is not running"), "{msg}");
+        assert!(!msg.contains(&format!("kill {pid}")), "{msg}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

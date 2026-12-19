@@ -4,6 +4,19 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 
 <!-- towncrier release notes start -->
 
+## 0.12.0 (2026-12-18)
+
+### Features
+
+- `claimdag list` supports repeatable `--status`, `--assignee`, `--kind`, and `-n` filters across text, JSON, and Cap'n Proto output.
+
+### Fixes
+
+- Record `(pid, generation)` in directory lock files so active queues reset the 1 s stuck-holder clock while bounding total wait at 30 s.
+- Publish `work.bin` and `schedule.tsv` atomically via `work.commit` with recovery on open/load, and refuse duplicate node/schedule IDs and weight 0 instead of falling back to defaults.
+- Recompute dependency readiness on release, reclaim, and reopen; collect active nodes once per schedule request; expose `has_cycle` and `cycle_nodes`; and preserve `pruned.log` on cross-device moves.
+
+
 ## 0.11.0 (2026-12-17)
 
 ### Features

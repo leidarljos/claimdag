@@ -15,8 +15,8 @@ copyright = "claimdag developers"
 author = "claimdag developers"
 # cog writes these from [workspace.package] version in the workspace Cargo.toml.
 # [[[cog import claimdag_version as v; cog.out(v.sphinx_lines()) ]]]
-release = "0.11.0"
-version = "0.11"
+release = "0.12.0"
+version = "0.12"
 # [[[end]]]
 
 extensions = [

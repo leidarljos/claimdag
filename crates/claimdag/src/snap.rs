@@ -112,14 +112,15 @@ pub fn decode_node_capnp(bytes: &[u8]) -> Result<WorkNode, String> {
     node_from_reader(root)
 }
 
-pub fn write_bin(
+/// Write a complete snapshot to a temp file in `dir` and fsync it.
+/// The caller renames it over [`SNAP_BIN`] once the schedule sidecar is staged.
+pub(crate) fn write_bin_tmp(
     dir: &Path,
     next_seq: u64,
     mint_seq: u64,
     nodes: &[&WorkNode],
-) -> Result<(), String> {
+) -> Result<std::path::PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let path = dir.join(SNAP_BIN);
     let seq = SNAP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!("{SNAP_BIN}.{}.{seq}.tmp", std::process::id()));
     let message = build_snap_message(next_seq, mint_seq, nodes)?;
@@ -129,21 +130,15 @@ pub fn write_bin(
         serialize::write_message(&mut bw, &message).map_err(|e| e.to_string())?;
         bw.flush().map_err(|e| e.to_string())?;
         let f = bw.into_inner().map_err(|e| e.into_error().to_string())?;
-        // The bytes reach the disk before the name moves, and the directory
-        // entry after, so a crash leaves the old snapshot or the new one and
-        // never a renamed file that is still empty.
+        // The bytes reach the disk before any name moves, so a crash leaves
+        // the previous snapshot and an unreferenced temp file.
         f.sync_all().map_err(|e| e.to_string())?;
-        drop(f);
-        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-        File::open(dir)
-            .and_then(|d| d.sync_all())
-            .map_err(|e| e.to_string())?;
         Ok(())
     })();
     if write_res.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    write_res
+    write_res.map(|()| tmp)
 }
 
 pub fn read_bin(dir: &Path) -> Result<(u64, u64, Vec<WorkNode>), String> {

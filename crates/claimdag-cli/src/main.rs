@@ -965,8 +965,7 @@ fn run() -> Result<(), String> {
             no_fence_active,
             json,
         } => {
-            let rep = g.schedule_report();
-            let wave_plan = workers.map(|k| g.wave_plan(k, !no_fence_active));
+            let (rep, wave_plan) = g.schedule_and_waves(workers, !no_fence_active);
             if json {
                 let mut payload = serde_json::json!({
                     "total_work": rep.total_work,
@@ -976,6 +975,8 @@ fn run() -> Result<(), String> {
                     "critical_path": rep.critical_path.iter().map(|id| id.to_hex()).collect::<Vec<_>>(),
                     "waves": rep.waves.iter().map(|w| w.iter().map(|id| id.to_hex()).collect::<Vec<_>>()).collect::<Vec<_>>(),
                     "redundant_edges": rep.redundant_edges.iter().map(|(u, v)| [u.to_hex(), v.to_hex()]).collect::<Vec<_>>(),
+                    "has_cycle": rep.has_cycle,
+                    "cycle_nodes": rep.cycle_nodes.iter().map(|id| id.to_hex()).collect::<Vec<_>>(),
                     "nodes": rep.nodes.iter().map(|n| serde_json::json!({
                         "id": n.id.to_hex(),
                         "summary": n.summary,
@@ -1030,6 +1031,10 @@ fn run() -> Result<(), String> {
                     rep.max_parallelism,
                     rep.redundant_edges.len()
                 );
+                if rep.has_cycle {
+                    let ids: Vec<String> = rep.cycle_nodes.iter().map(|id| id.to_hex()).collect();
+                    println!("cycle  {}", ids.join(" "));
+                }
                 if !rep.critical_path.is_empty() {
                     let cp: Vec<String> = rep
                         .critical_path

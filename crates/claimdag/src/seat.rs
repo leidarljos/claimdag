@@ -72,12 +72,15 @@ const ELSEWHERE: &str = "elsewhere";
 /// What a graph directory keeps besides its lock: the snapshot, optional
 /// scheduling metadata, the log of forced calls, the warning lines, and the
 /// pane's names.
-const KEPT: [&str; 5] = [
-    SNAP_BIN,
+const KEPT: [&str; 6] = [
     crate::SCHEDULE_FILE,
     "forced.log",
     crate::WARN_LOG,
     "handles.json",
+    "pruned.log",
+    // Last, so a crash mid-move leaves the destination without a snapshot
+    // and a retry still has a source graph to finish moving.
+    SNAP_BIN,
 ];
 
 fn euid() -> u32 {
@@ -270,13 +273,30 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     match std::fs::rename(from, to) {
-        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-            std::fs::copy(from, to)?;
-            std::fs::File::open(to)?.sync_all()?;
-            std::fs::remove_file(from)
-        }
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => install_copy(from, to),
         moved => moved,
     }
+}
+
+/// Copy onto a temp name in the destination directory, fsync, then rename.
+/// A crash during the copy leaves the previous destination file in place.
+fn install_copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    let leaf = to
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let tmp = to.with_file_name(format!(".{leaf}.moving"));
+    let copied = (|| -> std::io::Result<()> {
+        std::fs::copy(from, &tmp)?;
+        std::fs::File::open(&tmp)?.sync_all()?;
+        std::fs::rename(&tmp, to)?;
+        Ok(())
+    })();
+    if copied.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    copied?;
+    std::fs::remove_file(from)
 }
 
 /// Whether `dir` is a directory this user owns that holds a graph. A default
@@ -628,6 +648,12 @@ mod tests {
         let host = Host::new("move");
         host.graph("old");
         std::fs::write(host.dir("old").join("forced.log"), "a line\n").unwrap();
+        std::fs::write(host.dir("old").join("pruned.log"), "abc done\n").unwrap();
+        std::fs::write(
+            host.dir("old").join(crate::SCHEDULE_FILE),
+            "claimdag-schedule/v1\n",
+        )
+        .unwrap();
         let located = locate_from(None, None, host.env(false, euid()));
         assert_eq!(located.dir(), host.dir("old"));
         assert_eq!(
@@ -643,12 +669,33 @@ mod tests {
             std::fs::read_to_string(host.dir("state").join("forced.log")).unwrap(),
             "a line\n"
         );
+        assert_eq!(
+            std::fs::read_to_string(host.dir("state").join("pruned.log")).unwrap(),
+            "abc done\n"
+        );
+        assert!(host.dir("state").join(crate::SCHEDULE_FILE).is_file());
+        assert!(!host.dir("old").join("pruned.log").exists());
         let mode = std::fs::metadata(host.dir("state"))
             .unwrap()
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o700);
         assert_eq!(after.move_graph(), Ok(None));
+    }
+
+    #[test]
+    fn a_cross_device_copy_lands_by_rename_of_a_temp_file() {
+        let root = std::env::temp_dir().join(format!("claimdag-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let from = root.join("from.bin");
+        let to = root.join("to.bin");
+        std::fs::write(&from, b"snapshot-bytes").unwrap();
+        install_copy(&from, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"snapshot-bytes");
+        assert!(!from.exists());
+        assert!(!root.join(".to.bin.moving").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Serialises the tests that write the two variables the resolver reads.

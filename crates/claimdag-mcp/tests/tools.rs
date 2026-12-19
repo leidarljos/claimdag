@@ -62,10 +62,12 @@ const CLAIM_FIELDS: &[&str] = &["generation", "id"];
 const SCHEDULE_FIELDS: &[&str] = &[
     "critical",
     "critical_path",
+    "cycle_nodes",
     "ef",
     "es",
     "fence_active",
     "free_float",
+    "has_cycle",
     "has_unscoped",
     "holders",
     "id",

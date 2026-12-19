@@ -279,7 +279,13 @@ impl App {
             self.message = "select a node".into();
             return;
         };
-        let graph = WorkGraph::load_dir(&self.dir);
+        let graph = match WorkGraph::open_dir(&self.dir) {
+            Ok(graph) => graph,
+            Err(err) => {
+                self.message = err.to_string();
+                return;
+            }
+        };
         let Some(dep) = graph.get(id).and_then(|node| node.deps.first().copied()) else {
             self.message = "no edge".into();
             return;

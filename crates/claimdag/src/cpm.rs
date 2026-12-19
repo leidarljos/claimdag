@@ -15,7 +15,7 @@ use wavesched::cpm::{analyze, CpmItem, CpmReport};
 use wavesched::scope::ResourceScope;
 use wavesched::{plan_waves, LiveHold, UnscopedPolicy, WaveConfig, WorkItem};
 
-use crate::graph::{WorkGraph, WorkNode, WorkStatus};
+use crate::graph::{WorkGraph, WorkStatus};
 use crate::id::WorkId;
 
 /// CPM schedule metrics for one active (unfinished, unarchived) work node.
@@ -61,6 +61,11 @@ pub struct ScheduleReport {
     /// Transitive-reduction redundant edges `(parent, child)` where `parent`
     /// already reaches `child` via a path of length >= 2.
     pub redundant_edges: Vec<(WorkId, WorkId)>,
+    /// Whether any dependency cycle was found. Cycle nodes are still listed
+    /// and do not panic the schedule.
+    pub has_cycle: bool,
+    /// Nodes that participate in a dependency cycle, sorted by id.
+    pub cycle_nodes: Vec<WorkId>,
 }
 
 /// One packed conflict-free worker shard inside a [`ClaimWave`].
@@ -155,6 +160,13 @@ fn schedule_from_cpm(rep: &CpmReport, summaries: &HashMap<WorkId, String>) -> Sc
         .iter()
         .filter_map(|(u, v)| Some((WorkId::from_hex(u)?, WorkId::from_hex(v)?)))
         .collect();
+    let mut cycle_nodes: Vec<WorkId> = rep
+        .cycle_nodes
+        .iter()
+        .filter_map(|id| WorkId::from_hex(id))
+        .collect();
+    cycle_nodes.sort_unstable();
+    cycle_nodes.dedup();
     let mut nodes: Vec<NodeSchedule> = rep
         .nodes
         .iter()
@@ -190,6 +202,154 @@ fn schedule_from_cpm(rep: &CpmReport, summaries: &HashMap<WorkId, String>) -> Sc
         critical_path,
         nodes,
         redundant_edges,
+        has_cycle: rep.has_cycle,
+        cycle_nodes,
+    }
+}
+
+struct Prepared {
+    id: WorkId,
+    summary: String,
+    weight: u64,
+    deps: Vec<String>,
+    scopes: Vec<ResourceScope>,
+    held: bool,
+    holder: String,
+}
+
+fn prepare(graph: &WorkGraph) -> Vec<Prepared> {
+    graph
+        .active_nodes()
+        .into_iter()
+        .map(|node| Prepared {
+            id: node.id,
+            summary: node.summary.clone(),
+            weight: node.weight.max(1),
+            deps: node.blocking().map(WorkId::to_hex).collect(),
+            scopes: node
+                .resources
+                .iter()
+                .map(|raw| ResourceScope::parse(raw))
+                .collect(),
+            held: matches!(node.status, WorkStatus::Claimed | WorkStatus::Running),
+            holder: node.assignee.to_hex(),
+        })
+        .collect()
+}
+
+fn report_of(active: &[Prepared]) -> ScheduleReport {
+    let mut summaries = HashMap::with_capacity(active.len());
+    let items: Vec<CpmItem> = active
+        .iter()
+        .map(|node| {
+            summaries.insert(node.id, node.summary.clone());
+            CpmItem {
+                id: node.id.to_hex(),
+                weight: node.weight,
+                deps: node.deps.clone(),
+            }
+        })
+        .collect();
+    schedule_from_cpm(&analyze(&items), &summaries)
+}
+
+fn plan_of(active: Vec<Prepared>, workers: usize, fence_active: bool) -> ClaimWavePlan {
+    let workers = workers.max(1);
+    let mut summaries = HashMap::with_capacity(active.len());
+    let mut items = Vec::with_capacity(active.len());
+    let mut holds = Vec::new();
+    for node in active {
+        summaries.insert(node.id, node.summary.clone());
+        if fence_active && node.held {
+            holds.push(LiveHold {
+                id: node.id.to_hex(),
+                holder: node.holder,
+                scopes: node.scopes,
+            });
+            continue;
+        }
+        items.push(WorkItem {
+            id: node.id.to_hex(),
+            title: node.summary,
+            project: None,
+            parent: None,
+            priority: 0,
+            weight: node.weight,
+            deps: node.deps,
+            scopes: node.scopes,
+            inferred_scopes: false,
+        });
+    }
+    let config = WaveConfig {
+        workers,
+        group_subtrees: false,
+        unscoped: UnscopedPolicy::Warn,
+    };
+    let plan = plan_waves(&items, &holds, &config);
+    map_plan(workers, fence_active, plan, &summaries)
+}
+
+fn map_plan(
+    workers: usize,
+    fence_active: bool,
+    plan: wavesched::WavePlan,
+    summaries: &HashMap<WorkId, String>,
+) -> ClaimWavePlan {
+    let waves: Vec<ClaimWave> = plan
+        .waves
+        .into_iter()
+        .map(|w| ClaimWave {
+            index: w.index,
+            shards: w
+                .shards
+                .into_iter()
+                .map(|s| ClaimShard {
+                    index: s.index,
+                    items: s
+                        .items
+                        .iter()
+                        .filter_map(|id| WorkId::from_hex(id))
+                        .collect(),
+                    scopes: s.scopes,
+                    weight: s.weight,
+                    critical: s.critical,
+                    has_unscoped: s.has_unscoped,
+                })
+                .collect(),
+            total_weight: w.total_weight,
+            max_shard_weight: w.max_shard_weight,
+        })
+        .collect();
+    let waits: Vec<ClaimWait> = plan
+        .waits
+        .into_iter()
+        .filter_map(|w| {
+            let item = WorkId::from_hex(&w.item)?;
+            let holders: Vec<WorkId> = w
+                .holders
+                .iter()
+                .filter_map(|h| WorkId::from_hex(h))
+                .collect();
+            Some(ClaimWait {
+                item,
+                holders,
+                shared: w.shared,
+            })
+        })
+        .collect();
+    let unscoped: Vec<WorkId> = plan
+        .unscoped
+        .iter()
+        .filter_map(|id| WorkId::from_hex(id))
+        .collect();
+    let cpm = schedule_from_cpm(&plan.cpm, summaries);
+    ClaimWavePlan {
+        workers,
+        fence_active,
+        waves,
+        waits,
+        unscoped,
+        cpm,
     }
 }
 
@@ -200,39 +360,31 @@ impl WorkGraph {
     /// (non-terminal, non-archived) nodes using each node's `weight.max(1)`.
     #[must_use]
     pub fn schedule_report(&self) -> ScheduleReport {
-        let mut active: Vec<&WorkNode> = self
-            .list()
-            .into_iter()
-            .filter(|n| !n.archived && !n.status.is_terminal())
-            .collect();
-        active.sort_by_key(|n| n.id);
+        report_of(&prepare(self))
+    }
 
-        if active.is_empty() {
-            return ScheduleReport {
-                total_work: 0,
-                makespan: 0,
-                work_span_ratio: 0.0,
-                max_parallelism: 0,
-                waves: Vec::new(),
-                critical_path: Vec::new(),
-                nodes: Vec::new(),
-                redundant_edges: Vec::new(),
-            };
+    /// Schedule and, when `workers` is set, the K-worker wave plan, sharing
+    /// one active-node pass. With fencing off, the plan's CPM is the schedule,
+    /// so the graph is not analyzed twice.
+    #[must_use]
+    pub fn schedule_and_waves(
+        &self,
+        workers: Option<usize>,
+        fence_active: bool,
+    ) -> (ScheduleReport, Option<ClaimWavePlan>) {
+        let active = prepare(self);
+        match workers {
+            None => (report_of(&active), None),
+            Some(workers) if !fence_active => {
+                let plan = plan_of(active, workers, false);
+                let report = plan.cpm.clone();
+                (report, Some(plan))
+            }
+            Some(workers) => {
+                let report = report_of(&active);
+                (report, Some(plan_of(active, workers, true)))
+            }
         }
-
-        let mut summaries = HashMap::with_capacity(active.len());
-        let mut items = Vec::with_capacity(active.len());
-        for node in active {
-            summaries.insert(node.id, node.summary.clone());
-            items.push(CpmItem {
-                id: node.id.to_hex(),
-                weight: node.weight.max(1),
-                deps: node.blocking().map(WorkId::to_hex).collect(),
-            });
-        }
-
-        let rep = analyze(&items);
-        schedule_from_cpm(&rep, &summaries)
     }
 
     /// Compute a conflict-clustered, K-worker LPT wave schedule over active
@@ -243,114 +395,7 @@ impl WorkGraph {
     /// nodes are fenced into [`ClaimWavePlan::waits`].
     #[must_use]
     pub fn wave_plan(&self, workers: usize, fence_active: bool) -> ClaimWavePlan {
-        let workers = workers.max(1);
-        let mut active: Vec<&WorkNode> = self
-            .list()
-            .into_iter()
-            .filter(|n| !n.archived && !n.status.is_terminal())
-            .collect();
-        active.sort_by_key(|n| n.id);
-
-        let mut summaries = HashMap::with_capacity(active.len());
-        let mut items = Vec::with_capacity(active.len());
-        let mut holds = Vec::new();
-
-        for node in active {
-            summaries.insert(node.id, node.summary.clone());
-            let scopes: Vec<ResourceScope> = node
-                .resources
-                .iter()
-                .map(|r| ResourceScope::parse(r))
-                .collect();
-            let held = matches!(node.status, WorkStatus::Claimed | WorkStatus::Running);
-            if fence_active && held {
-                holds.push(LiveHold {
-                    id: node.id.to_hex(),
-                    holder: node.assignee.to_hex(),
-                    scopes,
-                });
-                continue;
-            }
-            items.push(WorkItem {
-                id: node.id.to_hex(),
-                title: node.summary.clone(),
-                project: None,
-                parent: None,
-                priority: 0,
-                weight: node.weight.max(1),
-                deps: node.blocking().map(WorkId::to_hex).collect(),
-                scopes,
-                inferred_scopes: false,
-            });
-        }
-
-        let config = WaveConfig {
-            workers,
-            group_subtrees: false,
-            unscoped: UnscopedPolicy::Warn,
-        };
-        let plan = plan_waves(&items, &holds, &config);
-
-        let waves: Vec<ClaimWave> = plan
-            .waves
-            .into_iter()
-            .map(|w| ClaimWave {
-                index: w.index,
-                shards: w
-                    .shards
-                    .into_iter()
-                    .map(|s| ClaimShard {
-                        index: s.index,
-                        items: s
-                            .items
-                            .iter()
-                            .filter_map(|id| WorkId::from_hex(id))
-                            .collect(),
-                        scopes: s.scopes,
-                        weight: s.weight,
-                        critical: s.critical,
-                        has_unscoped: s.has_unscoped,
-                    })
-                    .collect(),
-                total_weight: w.total_weight,
-                max_shard_weight: w.max_shard_weight,
-            })
-            .collect();
-
-        let waits: Vec<ClaimWait> = plan
-            .waits
-            .into_iter()
-            .filter_map(|w| {
-                let item = WorkId::from_hex(&w.item)?;
-                let holders: Vec<WorkId> = w
-                    .holders
-                    .iter()
-                    .filter_map(|h| WorkId::from_hex(h))
-                    .collect();
-                Some(ClaimWait {
-                    item,
-                    holders,
-                    shared: w.shared,
-                })
-            })
-            .collect();
-
-        let unscoped: Vec<WorkId> = plan
-            .unscoped
-            .iter()
-            .filter_map(|id| WorkId::from_hex(id))
-            .collect();
-
-        let cpm = schedule_from_cpm(&plan.cpm, &summaries);
-
-        ClaimWavePlan {
-            workers,
-            fence_active,
-            waves,
-            waits,
-            unscoped,
-            cpm,
-        }
+        plan_of(prepare(self), workers, fence_active)
     }
 }
 
@@ -522,5 +567,61 @@ mod tests {
             .shards
             .iter()
             .any(|s| s.items.contains(&blocked_dep)));
+    }
+
+    #[test]
+    fn unfenced_wave_plan_reuses_the_schedule_report() {
+        let mut g = WorkGraph::default();
+        let a = mk(&mut g, "a");
+        let b = mk_sched(&mut g, "b", 3, &["path:x"]);
+        g.link_dep(a, b, WorkId::ZERO).unwrap();
+        let report = g.schedule_report();
+        let (via, plan) = g.schedule_and_waves(Some(0), false);
+        let plan = plan.expect("wave plan");
+        assert_eq!(plan.workers, 1);
+        assert!(!report.has_cycle);
+        assert!(report.cycle_nodes.is_empty());
+        assert_eq!(via, report);
+        assert_eq!(plan.cpm, report);
+    }
+
+    #[test]
+    fn a_dependency_cycle_is_reported_and_does_not_panic() {
+        use crate::graph::{EdgeKind, WorkKind, WorkNode, WorkRole};
+        let dir = std::env::temp_dir().join(format!("claimdag-cycle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a_id = WorkId { hi: 1, lo: 1 };
+        let b_id = WorkId { hi: 2, lo: 2 };
+        let node = |id: WorkId, dep: WorkId| WorkNode {
+            id,
+            kind: WorkKind::Task,
+            status: WorkStatus::Ready,
+            role: WorkRole::Unset,
+            assignee: WorkId::ZERO,
+            parent: WorkId::ZERO,
+            deps: vec![dep],
+            dep_kinds: vec![EdgeKind::Hard],
+            cas_gen: 1,
+            created_unix: 1,
+            updated_unix: 1,
+            finished_unix: 0,
+            summary: "cycle".into(),
+            archived: false,
+            weight: 2,
+            resources: Vec::new(),
+        };
+        let a = node(a_id, b_id);
+        let b = node(b_id, a_id);
+        let bytes = crate::snap::encode_nodes_capnp(&[&a, &b]).unwrap();
+        std::fs::write(dir.join(crate::snap::SNAP_BIN), bytes).unwrap();
+        let g = WorkGraph::open_dir(&dir).unwrap();
+        let rep = g.schedule_report();
+        assert!(rep.has_cycle, "{rep:?}");
+        assert_eq!(rep.cycle_nodes, vec![a_id, b_id]);
+        let (same, plan) = g.schedule_and_waves(Some(2), true);
+        assert!(same.has_cycle);
+        assert!(plan.expect("plan").cpm.has_cycle);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
