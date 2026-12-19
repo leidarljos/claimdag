@@ -1961,8 +1961,13 @@ mod tests {
         assert!(!dir.path().join(COMMIT_FILE).exists());
         let g8 = server.reading().expect("read after commit recovered");
         assert!(
-            Arc::ptr_eq(&g7, &g8),
-            "recovered snapshot should warm the cache again"
+            g8.get(extra_commit).is_some(),
+            "post-recovery steady-state read must still see the recovered node"
+        );
+        let g9 = server.reading().expect("second steady-state read after recovery");
+        assert!(
+            Arc::ptr_eq(&g8, &g9),
+            "post-recovery steady-state snapshot should warm the cache again"
         );
 
         // Removing work.bin invalidates cache and returns an Absent refusal.
