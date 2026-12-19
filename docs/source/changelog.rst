@@ -11,7 +11,7 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 
 ### Features
 
--  ``claimdag list`` supports repeatable ``--status``, ``--assignee``, ``--kind``, and ``-n`` filters across text, JSON, and Cap'n Proto output.
+-  ``claimdag list`` supports repeatable ``--status``, ``--assignee``, and ``--kind`` filters plus ``-n`` / ``--limit`` across text, JSON, and Cap'n Proto output.
 
 ### Fixes
 
