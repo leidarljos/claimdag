@@ -14,6 +14,11 @@ deepest chain first, with ``waiting_below`` on each row. ``claimdag_ready_balanc
 orders by role and by worker, the same rule as ``ready --balanced`` in
 :doc:`Take the next node <howto-take>`.
 
+Each answer is a JSON object, in ``structuredContent`` and in the
+first text block. ``claimdag_ready``, ``claimdag_ready_balanced`` and
+``claimdag_list`` put their rows under ``nodes``. ``claimdag_reclaim``
+puts the ids it handed back under ``ids``.
+
 The tools that write are ``claimdag_upsert``, ``claimdag_link``,
 ``claimdag_unlink``, ``claimdag_claim``, ``claimdag_claim_next``,
 ``claimdag_renew``, ``claimdag_release``, ``claimdag_reopen``,

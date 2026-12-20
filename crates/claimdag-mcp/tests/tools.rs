@@ -207,26 +207,26 @@ fn input_fields(tool: &str) -> &'static [&'static str] {
     }
 }
 
-fn output_fields(tool: &str) -> &'static [&'static str] {
-    match tool {
-        "claimdag_ready"
-        | "claimdag_ready_balanced"
-        | "claimdag_list"
-        | "claimdag_complete"
-        | "claimdag_get"
-        | "claimdag_upsert"
-        | "claimdag_link"
+fn output_fields(tool: &str) -> BTreeSet<String> {
+    let fields: &[&str] = match tool {
+        "claimdag_ready" | "claimdag_ready_balanced" | "claimdag_list" => {
+            return field_set(NODE_FIELDS)
+                .into_iter()
+                .chain(["nodes".to_string()])
+                .collect();
+        }
+        "claimdag_complete" | "claimdag_get" | "claimdag_upsert" | "claimdag_link"
         | "claimdag_unlink" => NODE_FIELDS,
         "claimdag_claim"
         | "claimdag_claim_next"
         | "claimdag_renew"
         | "claimdag_release"
         | "claimdag_reopen" => CLAIM_FIELDS,
-        // A list of id strings has no object fields.
-        "claimdag_reclaim" => &[],
+        "claimdag_reclaim" => &["ids"],
         "claimdag_schedule" => SCHEDULE_FIELDS,
         other => panic!("no output fields for {other}"),
-    }
+    };
+    field_set(fields)
 }
 
 fn assert_keys(value: &Value, fields: &[&str]) {
@@ -521,7 +521,8 @@ impl Seat {
 
     fn rows(&mut self, name: &str, arguments: &str) -> Vec<Value> {
         let value = self.answer(name, arguments);
-        let rows = items(&value).to_vec();
+        assert_keys(&value, &["nodes"]);
+        let rows = items(field(&value, "nodes")).to_vec();
         for row in &rows {
             assert_keys(row, NODE_FIELDS);
         }
@@ -636,9 +637,19 @@ fn every_tool_returns_an_answer_and_an_error() {
             "input fields of {}",
             tool.name
         );
+        // A client before protocol 2026-07-28 is sent no output schema
+        // whose root type is not object, and no structured content that is
+        // not an object.
+        assert_eq!(
+            tool.output.get("type").and_then(Value::as_str),
+            Some("object"),
+            "output schema root of {}: {}",
+            tool.name,
+            tool.output
+        );
         assert_eq!(
             property_names(&tool.output),
-            field_set(output_fields(&tool.name)),
+            output_fields(&tool.name),
             "output fields of {}",
             tool.name
         );
@@ -827,7 +838,8 @@ fn every_tool_returns_an_answer_and_an_error() {
     // A lease of zero is already past, so the claim just taken is handed
     // back on this call. The answer is that id.
     let handed = seat.answer("claimdag_reclaim", r#"{"lease_seconds":0}"#);
-    let handed_ids: Vec<&str> = items(&handed).iter().map(text).collect();
+    assert_keys(&handed, &["ids"]);
+    let handed_ids: Vec<&str> = items(field(&handed, "ids")).iter().map(text).collect();
     assert_eq!(handed_ids, [PARSER]);
     let ready = seat.rows("claimdag_ready", "{}");
     assert_eq!(ids(&ready), [PARSER, SPEC]);

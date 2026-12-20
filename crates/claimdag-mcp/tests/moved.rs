@@ -340,12 +340,13 @@ impl Seat {
         let block = &items(field(result, "content"))[0];
         let body = text(field(block, "text"));
         let parsed = parse(body);
-        if let Some(structured) = result.get("structuredContent") {
-            assert_eq!(
-                &parsed, structured,
-                "{name}: text and structuredContent differ"
-            );
-        }
+        let structured = result
+            .get("structuredContent")
+            .unwrap_or_else(|| panic!("{name} returned no structuredContent\n{msg}"));
+        assert_eq!(
+            &parsed, structured,
+            "{name}: text and structuredContent differ"
+        );
         parsed
     }
 
@@ -356,7 +357,7 @@ impl Seat {
 
     fn ready(&mut self) -> Vec<Value> {
         let value = self.tool("claimdag_ready", "{}");
-        items(&value).to_vec()
+        items(field(&value, "nodes")).to_vec()
     }
 
     fn claim(&mut self, id: &str, assignee: &str) -> Value {

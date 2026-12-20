@@ -136,12 +136,35 @@ pub struct NodeRow {
     pub waiting_below: u32,
 }
 
+/// The rows a reading tool answers with, in the order the tool gives.
+///
+/// An object, not a bare list: for a client on a protocol revision before
+/// `2026-07-28`, rmcp 3.13 drops structured content that is not an object.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct NodeRows {
+    /// One row per node.
+    pub nodes: Vec<NodeRow>,
+}
+
+/// What a reclaim handed back. An object for the reason [`NodeRows`] is.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct Reclaimed {
+    /// Ids whose lease had run out, 32 hex characters each.
+    pub ids: Vec<String>,
+}
+
 /// A node the graph holds, or the status prune kept after dropping it.
 ///
 /// The two answers share no extra flag. A row has the fields a live node
 /// carries. A pruned node is only its id and the status it finished with.
+///
+/// Both variants serialize to an object, and the schema root says so. A
+/// client on a protocol revision before `2026-07-28` gets no `outputSchema`
+/// from rmcp 3.13 for a root whose `type` is not `"object"`, and an
+/// untagged enum's root is a bare `anyOf`.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
+#[schemars(extend("type" = "object"))]
 pub enum ReadNode {
     /// The graph still holds this node.
     Row(NodeRow),
@@ -571,31 +594,31 @@ impl ClaimdagServer {
     }
 
     #[tool(
-        description = "Work that can be taken right now: unblocked, unheld, and not finished, deepest chain first. Take the first one: the order is the critical path, so the head of a long chain outranks a leaf nothing waits on. Ask this before anything else. An empty answer means the seat is quiet; a failure means there is no graph here, which is a different thing.",
+        description = "Work that can be taken right now: unblocked, unheld, and not finished, deepest chain first. Take the first one: the order is the critical path, so the head of a long chain outranks a leaf nothing waits on. The rows are under nodes. Ask this before anything else. An empty answer means the seat is quiet; a failure means there is no graph here, which is a different thing.",
         annotations(
             title = "Claimable work",
             read_only_hint = true,
             open_world_hint = false
         )
     )]
-    async fn claimdag_ready(&self) -> Result<Json<Vec<NodeRow>>, Fail> {
+    async fn claimdag_ready(&self) -> Result<Json<NodeRows>, Fail> {
         let this = self.clone();
         run_blocking(move || {
             let graph = this.reading()?;
             let now = now_unix();
-            Ok(Json::plain(
-                graph
+            Ok(Json::plain(NodeRows {
+                nodes: graph
                     .ready_view_with_depths()
                     .into_iter()
                     .map(|(n, depth)| row(n, now, depth))
                     .collect(),
-            ))
+            }))
         })
         .await
     }
 
     #[tool(
-        description = "Work that can be taken right now, ordered by role suitability and worker dispersion with critical slack to prevent herd contention. Take the first one.",
+        description = "Work that can be taken right now, ordered by role suitability and worker dispersion with critical slack to prevent herd contention. The rows are under nodes. Take the first one.",
         annotations(
             title = "Balanced claimable work",
             read_only_hint = true,
@@ -605,7 +628,7 @@ impl ClaimdagServer {
     async fn claimdag_ready_balanced(
         &self,
         Parameters(args): Parameters<ReadyArgs>,
-    ) -> Result<Json<Vec<NodeRow>>, Fail> {
+    ) -> Result<Json<NodeRows>, Fail> {
         let role = WorkRole::from(args.role.unwrap_or(crate::args::Role::Unset));
         // Omitted is nobody. A string that is not an id is a bad id.
         let assignee = match args.assignee.as_deref() {
@@ -623,18 +646,18 @@ impl ClaimdagServer {
             } else {
                 graph.ready_view_with_depths()
             };
-            Ok(Json::plain(
-                nodes
+            Ok(Json::plain(NodeRows {
+                nodes: nodes
                     .into_iter()
                     .map(|(n, depth)| row(n, now, depth))
                     .collect(),
-            ))
+            }))
         })
         .await
     }
 
     #[tool(
-        description = "Every live node: what is held, by whom, and how long each held one has gone without word. The quiet seconds are what a reclaim decision is made from.",
+        description = "Every live node: what is held, by whom, and how long each held one has gone without word. The quiet seconds are what a reclaim decision is made from. The rows are under nodes.",
         annotations(
             title = "The live graph",
             read_only_hint = true,
@@ -644,20 +667,20 @@ impl ClaimdagServer {
     async fn claimdag_list(
         &self,
         Parameters(args): Parameters<ListArgs>,
-    ) -> Result<Json<Vec<NodeRow>>, Fail> {
+    ) -> Result<Json<NodeRows>, Fail> {
         let all = args.all.unwrap_or(false);
         let this = self.clone();
         run_blocking(move || {
             let graph = this.reading()?;
             let now = now_unix();
             let depth = graph.critical_depth();
-            Ok(Json::plain(
-                graph
+            Ok(Json::plain(NodeRows {
+                nodes: graph
                     .list_view(all, all)
                     .into_iter()
                     .map(|n| row(n, now, depth.get(&n.id).copied().unwrap_or(0)))
                     .collect(),
-            ))
+            }))
         })
         .await
     }
@@ -901,7 +924,7 @@ impl ClaimdagServer {
     }
 
     #[tool(
-        description = "Hand back every claim that has gone quiet longer than the lease, in seconds. A claim with no expiry is one a crashed worker keeps, along with the identity that held it. Returns what was handed back.",
+        description = "Hand back every claim that has gone quiet longer than the lease, in seconds. A claim with no expiry is one a crashed worker keeps, along with the identity that held it. Returns the ids handed back, under ids.",
         annotations(
             title = "Reclaim stale leases",
             read_only_hint = false,
@@ -913,7 +936,7 @@ impl ClaimdagServer {
     async fn claimdag_reclaim(
         &self,
         Parameters(args): Parameters<ReclaimArgs>,
-    ) -> Result<Json<Vec<String>>, Fail> {
+    ) -> Result<Json<Reclaimed>, Fail> {
         let lease_seconds = args.lease_seconds;
         let this = self.clone();
         run_blocking(move || {
@@ -925,7 +948,9 @@ impl ClaimdagServer {
                 Vec::new()
             };
             Ok(Json::noted(
-                handed.iter().map(|id| id.to_hex()).collect(),
+                Reclaimed {
+                    ids: handed.iter().map(|id| id.to_hex()).collect(),
+                },
                 warnings,
             ))
         })
@@ -1390,9 +1415,9 @@ mod tests {
         let me = WorkId { hi: 7, lo: 7 }.to_hex();
 
         let ready = server.claimdag_ready().await.expect("ready");
-        assert_eq!(ready.0.len(), 1, "{:?}", ready.0);
-        assert_eq!(ready.0[0].id, node.to_hex());
-        assert!(ready.0[0].assignee.is_none());
+        assert_eq!(ready.0.nodes.len(), 1, "{:?}", ready.0.nodes);
+        assert_eq!(ready.0.nodes[0].id, node.to_hex());
+        assert!(ready.0.nodes[0].assignee.is_none());
 
         let taken = server
             .claimdag_claim(Parameters(ClaimArgs {
@@ -1404,7 +1429,13 @@ mod tests {
             .expect("claims");
 
         // Taken work is not claimable, which is the point of asking.
-        assert!(server.claimdag_ready().await.expect("ready").0.is_empty());
+        assert!(server
+            .claimdag_ready()
+            .await
+            .expect("ready")
+            .0
+            .nodes
+            .is_empty());
 
         let done = server
             .claimdag_complete(Parameters(CompleteArgs {
@@ -1443,7 +1474,7 @@ mod tests {
             .claimdag_reclaim(Parameters(ReclaimArgs { lease_seconds: 0 }))
             .await
             .expect("reclaims");
-        assert_eq!(handed.0, vec![node.to_hex()]);
+        assert_eq!(handed.0.ids, vec![node.to_hex()]);
 
         let stale = server
             .claimdag_complete(Parameters(CompleteArgs {
@@ -1457,7 +1488,10 @@ mod tests {
         assert!(stale.is_err(), "a fenced holder finished the work");
 
         // And it is claimable again, which is what the reclaim was for.
-        assert_eq!(server.claimdag_ready().await.expect("ready").0.len(), 1);
+        assert_eq!(
+            server.claimdag_ready().await.expect("ready").0.nodes.len(),
+            1
+        );
     }
 
     /// No graph is not an empty graph, and a reader is told which it met.
@@ -1508,7 +1542,7 @@ mod tests {
             }))
             .await
             .expect("ready balanced");
-        assert_eq!(ready.0[0].id, node2.to_hex());
+        assert_eq!(ready.0.nodes[0].id, node2.to_hex());
 
         let claimed = server
             .claimdag_claim_next(Parameters(ClaimNextArgs {
@@ -1851,8 +1885,8 @@ mod tests {
             server.claimdag_list(Parameters(ListArgs { all: Some(false) })),
             server.claimdag_get(Parameters(GetArgs { id: node.to_hex() })),
         );
-        assert_eq!(ready_res.expect("ready").0.len(), 1);
-        assert_eq!(list_res.expect("list").0.len(), 1);
+        assert_eq!(ready_res.expect("ready").0.nodes.len(), 1);
+        assert_eq!(list_res.expect("list").0.nodes.len(), 1);
         assert!(matches!(get_res.expect("get").0, ReadNode::Row(_)));
 
         // Write tool updates resident cache immediately; subsequent read hits the updated Arc.
