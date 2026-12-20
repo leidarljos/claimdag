@@ -27,7 +27,7 @@ jobs:
       # The generator is not a workspace member, so the workspace check
       # never compiles it. The cache keeps the tag's crate and the last
       # build; the key changes when the generator or its lockfile does.
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             crates/claimdag/tests/fixtures/gen-0.8.0/target
