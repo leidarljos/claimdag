@@ -4,6 +4,13 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 
 <!-- towncrier release notes start -->
 
+## 0.12.1 (2026-12-22)
+
+### Fixes
+
+- Depend on `wavesched` 0.2 from crates.io instead of a git tag, so the workspace can be published again.
+
+
 ## 0.12.0 (2026-12-18)
 
 ### Features
