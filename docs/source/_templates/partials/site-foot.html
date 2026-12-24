@@ -5,9 +5,24 @@
     <li><a href="https://leidarljos.github.io/{{ t }}/"{% if t == project %} aria-current="page"{% endif %}><img src="https://leidarljos.github.io/marks/{{ t }}.svg" alt="" width="18" height="18">{{ t }}</a></li>
     {%- endfor %}
   </ul>
-  <p class="ll-foot-line">
-    <span><svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" ><path d="M7,20H4V4h3V20z M14,20h-3V12h3V20z M21,20h-3V8h3V20z" /></svg>Analytics by <a href="https://antics.turtletech.us/" target="_blank" rel="noopener noreferrer">antics</a></span>
-  </p>
+  <div class="manual-services" role="group" aria-label="Reading, citations and statistics">
+    <a href="https://antics.turtletech.us/share/47006451-a9a7-4024-bce7-c1caddbed9f8">
+      <img src="{{ pathto('_static/badges/antics-badge.svg', 1) }}" alt="Stats by Antics" width="172" height="36" loading="lazy" referrerpolicy="no-referrer">
+    </a>
+    <a href="https://scimap.rgoswami.me/reports/claimdag#adoption">
+      <img src="{{ pathto('_static/badges/meerkat-badge.svg', 1) }}" alt="Tracked with Meerkat" width="188" height="36" loading="lazy" referrerpolicy="no-referrer">
+    </a>
+    <a href="https://scimap.rgoswami.me/reports/claimdag#citation">
+      <img src="{{ pathto('_static/badges/ookcite-badge.svg', 1) }}" alt="Cite with OokCite" width="172" height="36" loading="lazy" referrerpolicy="no-referrer">
+    </a>
+    <a href="https://snapper.turtletech.us/community/">
+      <img src="{{ pathto('_static/badges/snapper-badge.svg', 1) }}" alt="Read with Snapper" width="172" height="36" loading="lazy" referrerpolicy="no-referrer">
+    </a>
+    <button type="button" class="sembr-toggle" aria-pressed="false">
+      One sentence per line <span class="sembr-state">off</span>
+    </button>
+    <a class="service-provider" href="https://turtletech.us/">TurtleTech ehf</a>
+  </div>
   <div class="ll-foot-reserved">
     {% include "components/foot-copyright.html" %}
     {% include "partials/foot-socials.html" %}
