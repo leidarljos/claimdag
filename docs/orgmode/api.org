@@ -161,6 +161,8 @@ Fields:
 - =pub critical_path: Vec<WorkId>=: One deterministic longest critical path (root to sink).
 - =pub nodes: Vec<NodeSchedule>=: Per-node CPM schedule metrics sorted by =(wave, total_float, id)=.
 - =pub redundant_edges: Vec<(WorkId, WorkId)>=: Transitive-reduction redundant edges =(parent, child)= where =parent= already reaches =child= via a path of length >= 2.
+- =pub has_cycle: bool=: Whether any dependency cycle was found. Cycle nodes are still listed and do not panic the schedule.
+- =pub cycle_nodes: Vec<WorkId>=: Nodes that participate in a dependency cycle, sorted by id.
 
 ** role_affinity_tier
 
@@ -287,6 +289,20 @@ pub fn schedule_report(&self) -> ScheduleReport
 #+end_src
 
 Compute full CPM schedule (=ES=, =EF=, =LS=, =LF=, total float, free float, critical path, topological waves, Brent =W/D= ratio, and Aho-Garey-Ullman transitive reduction redundant edges) over all active (non-terminal, non-archived) nodes using each node's =weight.max(1)=.
+
+
+*** WorkGraph::schedule_and_waves
+
+#+begin_src rust
+#[must_use]
+pub fn schedule_and_waves(
+        &self,
+        workers: Option<usize>,
+        fence_active: bool,
+    ) -> (ScheduleReport, Option<ClaimWavePlan>)
+#+end_src
+
+Schedule and, when =workers= is set, the K-worker wave plan, sharing one active-node pass. With fencing off, the plan's CPM is the schedule, so the graph is not analyzed twice.
 
 
 *** WorkGraph::wave_plan
@@ -463,7 +479,9 @@ The longest chain of unfinished work below each node, unit cost: the list-schedu
 pub fn critical_depth_of(&self, id: WorkId) -> u32
 #+end_src
 
-Critical depth (longest chain of unfinished, unarchived work waiting below =id=), matching =self.critical_depth().get(&id).copied().unwrap_or(0)= without traversing unrelated components of the graph.
+Critical depth (longest chain of unfinished, unarchived work waiting below =id=), the same number as =self.critical_depth().get(&id).copied().unwrap_or(0)=.
+
+One CSR pass over the whole graph. A per-node walk that re-scans each child's dependency list is quadratic on a dense graph, and a list of rows would pay it once per row.
 
 
 *** WorkGraph::ready_view
