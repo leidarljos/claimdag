@@ -1,6 +1,6 @@
 # Changelog
 
-Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
+Versions follow Semantic Versioning at 0.x: a minor version is a feature, a patch is a fix.
 
 <!-- towncrier release notes start -->
 

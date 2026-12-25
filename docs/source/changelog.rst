@@ -4,12 +4,13 @@ This page is ``CHANGELOG.md``. The version line in the workspace
 The :doc:`reference <reference>` is the current command line. The
 :doc:`tutorial <getting-started>` runs against that command line.
 
-Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
+Versions follow Semantic Versioning at 0.x: a minor version is a feature, a patch is a fix.
 
 0.12.1 (2026-12-22)
 ===================
 
-### Fixes
+Fixes
+-----
 
 - Depend on ``wavesched`` 0.2 from crates.io instead of a git tag, so the workspace can be published again.
 
@@ -18,11 +19,15 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 0.12.0 (2026-12-18)
 ===================
 
-### Features
+Features
+--------
 
 - ``claimdag list`` supports repeatable ``--status``, ``--assignee``, and ``--kind`` filters plus ``-n`` / ``--limit`` across text, JSON, and Cap'n Proto output.
 
-### Fixes
+.. _fixes-1:
+
+Fixes
+-----
 
 - Record ``(pid, generation)`` in directory lock files so active queues reset the 1 s stuck-holder clock while bounding total wait at 30 s.
 - Publish ``work.bin`` and ``schedule.tsv`` atomically via ``work.commit`` with recovery on open/load, and refuse duplicate node/schedule IDs and weight 0 instead of falling back to defaults.
@@ -33,7 +38,10 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 0.11.0 (2026-12-17)
 ===================
 
-### Features
+.. _features-1:
+
+Features
+--------
 
 - Integrate the zero-dependency ``wavesched`` crate for weighted CPM scheduling and conflict-aware wave/shard planning (``WorkGraph::schedule_report`` and ``WorkGraph::wave_plan``).
 - Add backward-compatible optional ``weight`` and ``resources`` metadata on ``WorkNode`` (preserving on-disk v0.8.0+ snapshot compatibility) with ``--weight`` and ``--resource`` flags on ``claimdag upsert`` / ``claimdag_upsert``.
@@ -44,7 +52,10 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 0.10.1 (2026-12-16)
 ===================
 
-### Fixes
+.. _fixes-2:
+
+Fixes
+-----
 
 - Compute ``critical_depth_indexed`` once per ready call and add precomputed-depth helpers on ``WorkGraph``.
 - Maintain incremental reverse-dependency and active-claim indexes on ``WorkGraph`` to eliminate O(N) scans in ``promote_dependents``, ``claim``, and ``claim_next``.
@@ -56,7 +67,10 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 0.10.0 (2026-12-08)
 ===================
 
-### Features
+.. _features-2:
+
+Features
+--------
 
 - Harden atomic snapshot writes and lock retries, adopt CSR adjacency and batched ready scheduling, and add CPM scheduling, transitive reduction, HRRN anti-starvation, fenced lease diagnostics, and Cap'n Proto CLI output.
 
@@ -65,7 +79,10 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 0.9.1 (2026-11-18)
 ==================
 
-### Fixes
+.. _fixes-3:
+
+Fixes
+-----
 
 - Absent-graph errors now point new users to ``claimdag upsert --summary "..."`` instead of telling them to claim something before any node exists.
 - CLI ``--help`` and invalid ``--kind``, ``--role``, and ``--status`` errors now list the valid enum values and option descriptions.
@@ -82,7 +99,8 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 - ``claimdag-mcp`` now supports ``--help``, ``--version``, and ``--dir <DIR>``, and exits 2 on unknown or incomplete flags instead of failing on stdin initialize.
 - ``claimdag-tui`` now shows unreadable ``work.bin`` errors in the status line instead of showing an empty graph with no error.
 
-### Documentation
+Documentation
+-------------
 
 - The README now writes critical slack as plain text "(delta)" instead of raw LaTeX.
 - ``--dir`` help text now names the full fallback order in both ``claimdag`` and ``claimdag-tui``, matching ``claimdag where``.
@@ -95,7 +113,10 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 0.9.0 (2026-11-18)
 ==================
 
-### Features
+.. _features-3:
+
+Features
+--------
 
 - A Model Context Protocol (MCP) client can add a node, link or unlink a dependency, and read one node.
   ``claimdag_upsert`` keeps the node's status when status is omitted.
@@ -103,7 +124,10 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
 - Every seat of a user finds the same default graph.
   ``claimdag where`` lists the candidate directories, and ``claimdag where --move`` migrates the graph.
 
-### Fixes
+.. _fixes-4:
+
+Fixes
+-----
 
 - A claimdag writer waits at most 1 s for the graph lock.
   It then names the process that has the lock and how to free it.
@@ -145,14 +169,18 @@ Versions follow semver at 0.x: a minor bump is a feature, a patch is a fix.
   The tool schema lists the seven roles.
   A short assignee is refused as a bad id.
 
-### Documentation
+.. _documentation-1:
+
+Documentation
+-------------
 
 - Each sentence added for a warning label is on its own line.
 - The command section of the reference is the help text of claimdag itself.
   The README and getting-started commands run in CI.
 - The how-to gives each sentence about the server's tools its own line.
 
-### Miscellaneous
+Miscellaneous
+-------------
 
 - A ``work.bin`` that 0.8.0 wrote opens, and saving it again writes the same bytes.
 - An integration test now calls every claimdag-mcp tool over JSON-RPC.

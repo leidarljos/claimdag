@@ -67,6 +67,11 @@ def render(markdown: str) -> str:
             lines.append(f"* {convert_inline(raw[3:].strip())}")
             lines.append("")
             continue
+        if raw.startswith("### "):
+            lines.append("")
+            lines.append(f"** {convert_inline(raw[4:].strip())}")
+            lines.append("")
+            continue
         if raw.startswith("- "):
             lines.append("- " + convert_inline(raw[2:].strip()))
             continue
