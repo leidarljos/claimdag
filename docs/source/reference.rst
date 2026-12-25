@@ -310,8 +310,7 @@ The rule for that is ``not-owner``.
 ``claim`` prints the new generation. Omit ``--gen`` on ``claim`` or ``complete``
 to ignore generation; ``--gen 0`` is refused as a mismatch because initial
 generation is 1. ``renew`` moves the lease and keeps that
-generation. ``get`` prints the node and its dependencies. ``complete --status
-done`` is refused while a dependency is unfinished. ``reopen`` brings a
+generation. ``get`` prints the node and its dependencies. ``complete --status done`` is refused while a dependency is unfinished. ``reopen`` brings a
 terminal node back to ready and moves the generation; no record of the
 earlier completion is kept on disk.
 

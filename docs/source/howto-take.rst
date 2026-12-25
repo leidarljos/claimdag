@@ -15,6 +15,7 @@ is the critical path of Hu (doi:10.1287/opre.9.6.841) and Graham
    $ a=$(claimdag upsert --summary "parse the manifest header")
    $ b=$(claimdag upsert --summary "reject a manifest with no header" --parent $a)
    $ claimdag link $a $b
+   092dca29...  71368334...
    $ claimdag ready
    092dca29...  ready  task  gen=1  below=1  parse the manifest header
    $ me=$(printf '%032x' 7)

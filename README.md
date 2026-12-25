@@ -4,10 +4,9 @@
 
 # claimdag
 
-**What is claimable right now?** CAS claim and complete on a DAG. One writer. Unpacked Cap'n on disk.
-
-The host process is the sole mutator. Snapshot is `work.bin` (mmap).
-This crate has no RPC surface.
+**What is this session handing out?** claimdag keeps the work of one session as
+a graph. A node is claimable once nothing blocks it. A claim is an atomic
+compare-and-swap, so two workers cannot both take one node.
 
 Docs: https://leidarljos.github.io/claimdag/
 
@@ -24,20 +23,16 @@ Docs: https://leidarljos.github.io/claimdag/
 
 The seat that claims through this graph is documented at https://leidarljos.github.io.
 
-```console
-$ cargo add claimdag
-$ cargo binstall claimdag-cli claimdag-mcp claimdag-tui
-```
-
-`cargo binstall` fetches the prebuilt binaries from the GitHub release.
-`cargo install --locked` takes the same crate names and builds from source.
-From a checkout of this repository, install onto `PATH` with:
+## Install
 
 ```console
-$ cargo install --locked --path crates/claimdag-cli
-$ cargo install --locked --path crates/claimdag-mcp
-$ cargo install --locked --path crates/claimdag-tui
+$ cargo binstall claimdag-cli claimdag-mcp claimdag-tui   # the prebuilt binaries
+$ cargo add claimdag                                      # the library
 ```
+
+`cargo install --locked` takes the same names and builds from source. In a
+checkout, `cargo install --locked --path crates/claimdag-cli` installs that
+tree, and the other two are beside it.
 
 ## First minute
 
@@ -46,60 +41,32 @@ $ export CLAIMDAG_DIR=/tmp/demo-claims
 $ a=$(claimdag upsert --summary "parse the manifest header")
 $ b=$(claimdag upsert --summary "reject a manifest with no header" --parent $a)
 $ claimdag link $a $b
+092dca29...  71368334...
 $ claimdag list
 71368334...  todo  task  gen=1  reject a manifest with no header
 092dca29...  ready  task  gen=1  parse the manifest header
+$ claimdag claim $a --assignee $(printf '%032x' 7)
+gen=2
 ```
 
-```console
-$ me=$(printf '%032x' 7)
-$ a=$(claimdag --dir /tmp/demo-seat upsert --summary "land the adapter")
-$ b=$(claimdag --dir /tmp/demo-seat upsert --summary "write the tree")
-$ claimdag --dir /tmp/demo-seat link $a $b
-$ claimdag --dir /tmp/demo-seat list
-$ claimdag --dir /tmp/demo-seat list --json --all
-$ claimdag --dir /tmp/demo-seat claim $a --assignee $me
-$ claimdag --dir /tmp/demo-seat release $a --actor $me
-$ claimdag --dir /tmp/demo-seat complete $a --actor $me
-$ claimdag --dir /tmp/demo-seat archive $a
-```
+`ready` lists what may be taken, and `claim` takes it. The
+[tutorial](https://leidarljos.github.io/claimdag/getting-started.html) goes on
+through claim, release and complete.
 
-## Law
+## What holds
 
-- One in-process graph. The host is the sole mutator.
-- Snapshot is unpacked Cap'n `work.bin`. Hosts mmap it.
-- Ids are 128-bit `WorkId`. Kind, status, and role are closed enums.
-- Summary is the only open text field.
-- `claim` is CAS on `gen` (omit `--gen` to ignore). Terminal is sticky.
-- `archive` sets a flag on a terminal node. The status stays the terminal status it already had. The node stays in the snapshot.
-- Default `list` is live work only (`--terminal`, `--archived`, `--all`). `--status`, `--assignee`, `--kind` and `-n` narrow that view.
+- One process writes the graph. The snapshot is one Cap'n Proto file, `work.bin`, and readers map it. The library has no RPC surface; `claimdag-mcp` serves a graph to a client.
+- `claim` compares the node's generation when `--gen` names one. A terminal status is final.
 - `link` records an edge. Hard, needs, pin and history block; advisory does not. A blocking cycle exits 3.
-- `ready` is unblocked and unheld, deepest chain first. Take the first one.
+- `ready` is unblocked and unheld, the longest chain of unfinished work first, and each row carries `waiting_below`. Take the first one. With many workers, `ready --balanced` and `claim-next` spread them over the top nodes. [Take the next node](https://leidarljos.github.io/claimdag/howto-take.html) has the rule and its sources.
+- `archive` flags a terminal node and leaves its status. `list` shows live work; `--terminal`, `--archived` and `--all` widen it.
+- Ids are 128 bits. Kind, status and role are closed enums, and the summary is the only free text.
 
-## Which ready node
+`claimdag-tui` draws the parent forest and works on the graph through the same
+calls. The [pane guide](https://leidarljos.github.io/claimdag/howto-pane.html)
+has its keys. The file format is
+[schema/claimdag.capnp](schema/claimdag.capnp).
 
-`ready` orders by the longest chain of unfinished work below a node, unit
-cost, then recency, then id: the list-scheduling priority (Hu, DOI
-10.1287/opre.9.6.841; Graham, DOI 10.1137/0117039; HEFT, DOI 10.1109/71.993206).
-Every row carries `waiting_below`, so the order is on the row.
+## License
 
-For multi-worker concurrency, `ready --balanced` and `claim-next` apply the Power
-of Two Choices (P2C) bounded by critical slack (delta). Probes are seeded with
-the requesting worker ID to prevent herding on the top node while strictly prioritizing
-role affinity and preserving critical path progress.
-
-## WorkGraph pane
-
-`claimdag-tui` draws the parent forest.
-It claims, completes and archives through the same `WorkGraph` calls the command line makes.
-A call that records a warning on the command line records it in the pane too.
-Bindings, the actor id and the handle names are in the [how-to](https://leidarljos.github.io/claimdag/howto.html).
-
-```console
-$ CLAIMDAG_DIR=/tmp/demo-seat claimdag-tui
-```
-
-Docs: [docs/orgmode/architecture.org](docs/orgmode/architecture.org).
-Schema: [schema/claimdag.capnp](schema/claimdag.capnp).
-
-License: MIT OR Apache-2.0.
+MIT OR Apache-2.0.
