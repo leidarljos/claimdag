@@ -10,7 +10,7 @@
        <img class="vi-hero-mark" src="_static/mark.svg" width="64" height="64" alt="" />
        <div>
          <p class="vi-hero-name">claimdag</p>
-         <p class="vi-hero-tag">CAS claim and complete on a DAG</p>
+         <p class="vi-hero-tag">What is this session handing out?</p>
        </div>
      </div>
      <div class="vi-hero-actions">
@@ -26,6 +26,26 @@ finds the node held. The holder finishes the node, or the lease returns
 it, and a node whose dependencies are all done becomes ready. One
 process mutates the graph. The snapshot is unpacked Cap'n Proto in
 =work.bin=, and readers map that file.
+
+* First minute
+
+#+begin_src console
+$ export CLAIMDAG_DIR=/tmp/demo-claims
+$ a=$(claimdag upsert --summary "parse the manifest header")
+$ b=$(claimdag upsert --summary "reject a manifest with no header" --parent $a)
+$ claimdag link $a $b
+092dca29...  71368334...
+$ claimdag list
+71368334...  todo  task  gen=1  reject a manifest with no header
+092dca29...  ready  task  gen=1  parse the manifest header
+$ claimdag claim $a --assignee $(printf '%032x' 7)
+gen=2
+#+end_src
+
+The second node waits on the first, so =list= shows the first one ready.
+The claim takes it and moves its generation. The
+[[file:getting-started.org][tutorial]] goes on from there: a second worker
+that is refused, the lease, and the node that opens when this one is done.
 
 * Why
 

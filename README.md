@@ -4,9 +4,9 @@
 
 # claimdag
 
-What may a worker take next, and who holds what now? claimdag keeps the work of
-one session as a graph. A node is claimable once nothing blocks it. A claim is
-an atomic compare-and-swap, so two workers cannot both take one node.
+**What is this session handing out?** claimdag keeps the work of one session as
+a graph. A node is claimable once nothing blocks it. A claim is an atomic
+compare-and-swap, so two workers cannot both take one node.
 
 Docs: https://leidarljos.github.io/claimdag/
 
@@ -41,6 +41,7 @@ $ export CLAIMDAG_DIR=/tmp/demo-claims
 $ a=$(claimdag upsert --summary "parse the manifest header")
 $ b=$(claimdag upsert --summary "reject a manifest with no header" --parent $a)
 $ claimdag link $a $b
+092dca29...  71368334...
 $ claimdag list
 71368334...  todo  task  gen=1  reject a manifest with no header
 092dca29...  ready  task  gen=1  parse the manifest header
