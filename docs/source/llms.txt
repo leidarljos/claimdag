@@ -1,6 +1,6 @@
 # claimdag
 
-> Claim dependency DAG tracker and lease coordinator.
+> What is this session handing out? claimdag keeps the work of one session as a graph. A node is claimable once nothing blocks it, and a claim is an atomic compare-and-swap, so two workers cannot both take one node.
 
 Repository: https://github.com/leidarljos/claimdag
 Documentation: https://leidarljos.github.io/claimdag/
@@ -8,12 +8,19 @@ Documentation: https://leidarljos.github.io/claimdag/
 ## Documentation
 
 - [Install](https://leidarljos.github.io/claimdag/install.html)
-- [Tutorial](https://leidarljos.github.io/claimdag/getting-started.html)
-- [How-to](https://leidarljos.github.io/claimdag/howto.html)
-- [Topics](https://leidarljos.github.io/claimdag/topics.html)
+- [Getting started](https://leidarljos.github.io/claimdag/getting-started.html)
+- [Take the next node](https://leidarljos.github.io/claimdag/howto-take.html)
+- [Fence a completion](https://leidarljos.github.io/claimdag/howto-lease.html)
+- [Point at a graph](https://leidarljos.github.io/claimdag/howto-dir.html)
+- [Archive finished work](https://leidarljos.github.io/claimdag/howto-archive.html)
+- [Drive the pane](https://leidarljos.github.io/claimdag/howto-pane.html)
+- [Serve the graph](https://leidarljos.github.io/claimdag/howto-mcp.html)
+- [Concepts](https://leidarljos.github.io/claimdag/concepts.html)
+- [Architecture](https://leidarljos.github.io/claimdag/architecture.html)
 - [Reference](https://leidarljos.github.io/claimdag/reference.html)
+- [Explanation](https://leidarljos.github.io/claimdag/explanation.html)
 - [Changelog](https://leidarljos.github.io/claimdag/changelog.html)
 
 ## Optional
 
-- [Full technical overview](https://leidarljos.github.io/claimdag/llms-full.txt)
+- [Every page above as one text](https://leidarljos.github.io/claimdag/llms-full.txt)
