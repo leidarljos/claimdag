@@ -1,11 +1,5 @@
 This page lists the public items of the ``claimdag`` library, read from the
-crate sources. ``cargo doc --no-deps -p claimdag`` writes the same items
-as HTML. ``docs/build.sh`` and the docs-site workflow copy that HTML to
-``rustdoc/claimdag/index.html`` next to this page.
-
-.. raw:: html
-
-   <p><a href="rustdoc/claimdag/index.html">claimdag rustdoc</a></p>
+crate sources. `docs.rs <https://docs.rs/claimdag>`__ has a page for each item, with a link to its source.
 
 The command line is the :doc:`reference <reference>`. The panes and the
 server are the :doc:`how-to guides <howto>`.
