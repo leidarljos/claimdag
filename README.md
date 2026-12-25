@@ -13,7 +13,7 @@ Docs: https://leidarljos.github.io/claimdag/
 | Page | What it answers |
 |---|---|
 | [Install](https://leidarljos.github.io/claimdag/install.html) | Linux and macOS archives, and a source build |
-| [Getting started](https://leidarljos.github.io/claimdag/getting-started.html) | Upsert, claim, complete on a scratch graph |
+| [Getting started](https://leidarljos.github.io/claimdag/getting-started.html) | Add, claim and complete a task on a scratch graph |
 | [How-to](https://leidarljos.github.io/claimdag/howto.html) | Leases, release, ready |
 | [Concepts](https://leidarljos.github.io/claimdag/concepts.html) | Nodes, the parent edge, the dependency, the generation |
 | [Reference](https://leidarljos.github.io/claimdag/reference.html) | Verbs, generation, snapshot |
@@ -55,10 +55,10 @@ through claim, release and complete.
 
 ## What holds
 
-- One process writes the graph. The snapshot is one Cap'n Proto file, `work.bin`, and readers map it. The library has no RPC surface; `claimdag-mcp` serves a graph to a client.
+- One process writes the graph. The snapshot is one Cap'n Proto file, `work.bin`, and readers map it. The library runs in the caller's process; `claimdag-mcp` serves a graph to a client.
 - `claim` compares the node's generation when `--gen` names one. A terminal status is final.
 - `link` records an edge. Hard, needs, pin and history block; advisory does not. A blocking cycle exits 3.
-- `ready` is unblocked and unheld, the longest chain of unfinished work first, and each row carries `waiting_below`. Take the first one. With many workers, `ready --balanced` and `claim-next` spread them over the top nodes. [Take the next node](https://leidarljos.github.io/claimdag/howto-take.html) has the rule and its sources.
+- `ready` lists what nothing blocks and nobody holds, the longest chain of unfinished work first, and each row carries the length of that chain (`below=`, in JSON `waiting_below`). Take the first one. With many workers, `ready --balanced` and `claim-next` spread them over the top nodes. [Take the next node](https://leidarljos.github.io/claimdag/howto-take.html) has the rule and its sources.
 - `archive` flags a terminal node and leaves its status. `list` shows live work; `--terminal`, `--archived` and `--all` widen it.
 - Ids are 128 bits. Kind, status and role are closed enums, and the summary is the only free text.
 

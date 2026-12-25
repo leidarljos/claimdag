@@ -14,7 +14,7 @@ generation. ``renew`` writes a new timestamp and leaves the generation where
 it is. ``reclaim`` returns every claimed or running node whose timestamp is
 at least the lease seconds old, and moves the generation. Chubby's leases
 and ZooKeeper's ephemeral nodes answer a dead holder with an expiry. This
-graph has one mutator and no channel back from the worker, so the
+graph has one writer and no channel back from the worker, so the
 timestamp is the evidence that the holder is still there. The default
 lease is 900 seconds.
 
@@ -24,10 +24,10 @@ A generation is a fence
 The generation moves on claim, reclaim, release, reopen, archive, and
 unarchive. A holder that was reclaimed still carries the old number. A
 reclaim clears the assignee, and a cleared assignee is what lets a later
-caller finish an unheld node. Passing the generation back refuses that
+caller finish a node that nobody holds. Passing the generation back refuses that
 caller when the stored number has moved. ``renew`` leaves the generation
-alone, because a renewal keeps the same holder and moving the number would
-invalidate the token that holder is about to complete with.
+alone: the holder is the same, and a new number would refuse the completion
+that holder is about to send.
 
 ``claim`` moves the generation and prints the new value. ``complete --gen``
 refuses with ``complete: gen mismatch`` when the node is no longer at that
@@ -59,8 +59,8 @@ pass over the graph computes the depth. At four thousand nodes that pass
 is under a millisecond. ``ready`` prints the depth as ``below``, and the
 :doc:`take-the-next-node <howto-take>` guide is the command.
 
-One mutator across processes
-============================
+One writer across processes
+===========================
 
 Every command line and every server call that changes the graph takes an
 advisory lock on the graph directory, held from load to save. Two workers

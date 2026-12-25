@@ -7,8 +7,7 @@ Command line
 
 ``claimdag [--dir DIR] VERB``
 
-The verbs and flags below are what ``claimdag --help`` and each verb's
-``--help`` print.
+This is what ``claimdag --help`` and each verb's ``--help`` print.
 
 ::
 

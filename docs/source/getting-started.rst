@@ -1,6 +1,6 @@
 Install ``claimdag`` from the :doc:`installation <install>` page if it is
 not already on ``PATH``. Everything below runs in a scratch directory. By the end you will have two
-nodes, one waiting on the other, and a claim a second worker cannot steal.
+tasks, called nodes here, one waiting on the other, and a claim a second worker cannot steal.
 You will see a stalled claim handed back by its lease, and a finished node
 unblock the next.
 
@@ -18,7 +18,8 @@ unblock the next.
    71368334...  todo  task  gen=1  reject a manifest with no header
    092dca29...  ready  task  gen=1  parse the manifest header
 
-Ids are 32 hex characters, minted from the node's own fields. ``link`` adds a
+Ids are 32 hex characters, minted from the node's own fields. These pages
+shorten one to its first eight and three dots. ``link`` adds a
 hard dependency and prints its two ends: the child becomes ready when the
 parent is done.
 Readiness is derived, never set by hand. ``list`` prints newest first, and
@@ -54,7 +55,7 @@ everything after carries.
 was renewed within 60 seconds, ``reclaim --lease 60`` prints ``none``. When a
 claim does sit quiet past the lease, ``reclaim`` hands it back and moves
 its generation so a stalled worker's ``complete --gen 2`` is refused
-instead of finishing work that is now somebody else's (see
+instead of finishing work that another worker now holds (see
 :doc:`Fence a completion <howto-lease>` for an example with ``--lease 0``).
 
 4. Finish, and see what opened

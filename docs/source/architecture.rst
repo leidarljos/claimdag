@@ -1,4 +1,5 @@
-One writer. Unpacked Cap'n on disk. Hosts mmap ``work.bin``. The
+One process writes the graph. The file on disk is unpacked Cap'n Proto, and
+every reader maps it into memory. The
 :doc:`concepts <concepts>` page is the model this layout stores. The
 :doc:`explanation <explanation>` is why the snapshot belongs to one
 session.
@@ -6,8 +7,8 @@ session.
 Law
 ===
 
-- The host process is the sole mutator.
-- The schema is claimdag's. This crate has no RPC surface.
+- Only the host process writes the graph.
+- The schema is part of this crate. Nothing here is a remote call.
 - Ids are 128-bit ``WorkId``. Kind, status, and role are closed enums.
 - Summary is the only open text field.
 - Terminal status is sticky. ``archive`` is a flag on a terminal node. The status field stays the terminal status it already had.
@@ -36,19 +37,19 @@ as it is.
 Split
 =====
 
-========================= =========================================================================================================
+========================= ===========================================================================================================================
 Piece                     Role
-========================= =========================================================================================================
+========================= ===========================================================================================================================
 ``schema/claimdag.capnp`` Snap, node, and id
 ``crates/claimdag``       DAG, compare-and-swap, mmap load. Public items are the :doc:`API reference <api>`
 ``crates/claimdag-cli``   ``claimdag`` over a directory. Verbs are the :doc:`reference <reference>`
-``claimdag-tui``          ratatui forest over the parents. Mutations go through the same ``WorkGraph`` calls the command line makes
-========================= =========================================================================================================
+``claimdag-tui``          A forest over the parents, drawn with ``ratatui``. Mutations go through the same ``WorkGraph`` calls the command line makes
+========================= ===========================================================================================================================
 
 Disk
 ====
 
-- Write: atomic replace of ``$dir/work.bin`` (unpacked Cap'n).
+- Write: atomic replace of ``$dir/work.bin`` (unpacked Cap'n Proto).
 - Read: mmap ``work.bin``.
 - Default ``list`` and the pane show live nodes: a terminal node and an archived node stay out until the flag asks for them.
 

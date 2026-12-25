@@ -10,8 +10,7 @@ verbs change. Worked sequences are the [[file:howto.org][how-to guides]].
 
 =claimdag [--dir DIR] VERB=
 
-The verbs and flags below are what =claimdag --help= and each verb's
-=--help= print.
+This is what =claimdag --help= and each verb's =--help= print.
 
 # The block below is written by cog from docs/scripts/dump-help.sh.
 # docs-commands builds claimdag and fails when a flag moves. The version

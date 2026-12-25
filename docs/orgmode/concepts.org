@@ -12,7 +12,7 @@ A claimdag graph is a set of nodes plus two kinds of edge. The
 * Node
 
 A node has a 32-hex id, a kind, a status, a role, an assignee, a parent, a
-list of dependencies, a generation, three unix timestamps, a summary, and
+list of dependencies, a generation, three Unix timestamps, a summary, and
 an archive flag.
 
 The id is xxHash3-128, printed as 32 lowercase hex characters. The zero id
@@ -52,10 +52,10 @@ parent to finish.
 | Status | Meaning |
 |---|---|
 | =todo= | Stored status. Dependencies still decide whether it is ready. |
-| =ready= | Derived. Every dependency is =done=, and the node is unheld. |
+| =ready= | Derived. Every dependency is =done=, and nobody holds the node. |
 | =claimed= | One assignee holds it. =claim= is the call that writes this. |
 | =running= | Held. =WorkGraph::set_running= writes it. The command line has no verb for it. |
-| =blocked= | =upsert= may store this on an unheld node. It becomes ready when every dependency is =done=. |
+| =blocked= | =upsert= may store this on a node that nobody holds. It becomes ready when every dependency is =done=. |
 | =done= | Terminal. =complete --status done= is refused while a dependency is unfinished. |
 | =failed= | Terminal. Allowed while a dependency is unfinished. |
 | =cancelled= | Terminal. Allowed while a dependency is unfinished. |
@@ -71,8 +71,8 @@ status leaves the stored status unchanged and prints that stored status.
 The snapshot keeps no record of the earlier
 completion. =archive= sets a flag on a terminal node and moves the
 generation. The status field stays =done=, =failed=, or =cancelled=. The
-node stays in the snapshot. =list= hides archived nodes unless =--archived=
-or =--all= is set.
+node stays in the snapshot. =list= shows archived nodes only with =--archived=
+or =--all=.
 
 * Generation
 

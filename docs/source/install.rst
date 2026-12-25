@@ -1,7 +1,7 @@
 ``claimdag`` is the command line. ``claimdag-mcp`` is the server. ``claimdag-tui``
 is the pane. Each one reads and writes the same ``work.bin``.
 
-The :doc:`tutorial <getting-started>` assumes ``claimdag`` is on ``PATH``. The
+The :doc:`tutorial <getting-started>` needs ``claimdag`` on ``PATH``. The
 :doc:`reference <reference>` is the command line those binaries implement.
 
 Release archives
@@ -77,7 +77,7 @@ repository root:
    $ cargo install --locked --path crates/claimdag-mcp
    $ cargo install --locked --path crates/claimdag-tui
 
-The check workflow builds and tests this workspace with rustc 1.97.1.
+The check workflow builds and tests this workspace with Rust 1.97.1.
 
 A library user adds the crate:
 

@@ -41,6 +41,6 @@ on stderr and in ``warn.log``. ``--force`` finishes the node for nobody and
 appends a line to ``forced.log`` instead.
 
 ``reopen`` brings a terminal node back to ready and moves the generation.
-The :doc:`archive how-to <howto-archive>` is the flag that hides a
-finished node from the default list. The :doc:`concepts <concepts>`
+The :doc:`archive how-to <howto-archive>` is the flag that takes a
+finished node out of ``list --terminal``. The :doc:`concepts <concepts>`
 page lists every call that moves the generation.

@@ -18,7 +18,7 @@ writes a warning on the command line writes it in the pane too.
 
 ``--dump`` prints the forest and exits. Both lines say ready: the parent
 edge draws the tree, and it does not block the child. A dependency does,
-which is what ``link`` records. ``--all`` with ``--dump`` includes
+and ``link`` records one. ``--all`` with ``--dump`` includes
 finished and archived work. Without ``--dump`` the program opens the
 terminal and waits for a key.
 
@@ -34,7 +34,7 @@ Key                      Action
 ``A``                    show archived work
 ``r``                    reload
 ``j`` / Down, ``k`` / Up move the selection
-``q`` or Esc             quit
+``q`` or ``Esc``         quit
 ======================== =======================
 
 The footer in the pane draws the same bindings. Colours come from the
