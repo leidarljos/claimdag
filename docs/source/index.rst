@@ -8,18 +8,19 @@
          <p class="vi-hero-tag">What is this session handing out?</p>
        </div>
      </div>
+     <p class="vi-hero-tagline">claimdag keeps the tasks of one session in a graph and gives each to one worker, once nothing blocks it.</p>
      <div class="vi-hero-actions">
        <a class="vi-btn vi-btn-gold" href="getting-started.html">Tutorial</a>
        <a class="vi-btn vi-btn-ghost" href="install.html">Install</a>
      </div>
    </div>
 
-claimdag hands work to callers from a directed acyclic graph of nodes. A
-claim is compare-and-swap on the node's generation, so a second caller
-finds the node held. The holder finishes the node, or the lease returns
-it, and a node whose dependencies are all done becomes ready. One
-process mutates the graph. The snapshot is unpacked Cap'n Proto in
-``work.bin``, and readers map that file.
+Install
+=======
+
+.. code:: console
+
+   $ cargo install --locked claimdag-cli
 
 First minute
 ============
@@ -37,22 +38,32 @@ First minute
    $ claimdag claim $a --assignee $(printf '%032x' 7)
    gen=2
 
-The second node waits on the first, so ``list`` shows the first one ready.
-The claim takes it and moves its generation. The
+A node is one task. ``upsert`` adds it and prints its id, 32 digits that these
+pages shorten to eight and three dots. The second node waits for the first, so
+``list`` shows the first one ready. The claim takes that one for worker 7. The
 :doc:`tutorial <getting-started>` goes on from there: a second worker
 that is refused, the lease, and the node that opens when this one is done.
 
-Why
-===
+What it does
+============
 
-A holder that exits without ``release`` leaves the node claimed. One
-assignee has at most one live node, so that identity takes nothing else
-while the claim stands. The lease is the bound on that quiet time:
-``renew`` records that the holder is still there, and ``reclaim`` returns
-every claim that has been quiet longer than the lease, moving the
-generation. A later ``complete --gen`` from the old holder is refused. The
-graph answers which session node is held, and by whom. The tracker keeps
-the ticket.
+A node is ready once every node it depends on is done. ``claim`` checks that the
+node is still free and takes it in one step (compare-and-swap), so of two
+workers that ask at the same time one is refused. The holder finishes the node
+or releases it.
+
+A worker that stops without a word would keep its node. Each claim is therefore
+a lease: ``renew`` says that the worker is still there, and ``reclaim`` takes back
+every claim that has been quiet for longer than the lease. The number after
+``gen=`` is the node's generation. It moves when a claim is taken or taken back,
+so ``complete --gen`` from the old holder is refused.
+
+The graph is one file, ``work.bin``, in the directory that ``CLAIMDAG_DIR`` names.
+One process at a time writes it. It says which task is held and by whom, and the
+ticket stays in the tracker.
+
+``cargo binstall claimdag-cli`` downloads the same program already built. The
+:doc:`installation <install>` page also has the server and the pane.
 
 .. raw:: html
 
