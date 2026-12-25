@@ -27,11 +27,12 @@ pub struct NodeSchedule {
     pub es: u32,
     /// Earliest finish time (`es + weight`).
     pub ef: u32,
-    /// Latest start time without delaying the overall makespan.
+    /// Latest start time that does not delay the whole schedule.
     pub ls: u32,
-    /// Latest finish time without delaying the overall makespan.
+    /// Latest finish time that does not delay the whole schedule.
     pub lf: u32,
-    /// Total float (`ls - es`): maximum delay before slipping the makespan.
+    /// Total float (`ls - es`): how long the node can wait before the whole
+    /// schedule slips.
     pub total_float: u32,
     /// Free float: maximum delay before slipping any immediate successor's `es`.
     pub free_float: u32,
@@ -112,7 +113,7 @@ pub struct ClaimWait {
 /// Complete conflict-clustered, K-worker LPT wave schedule over active nodes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClaimWavePlan {
-    /// Effective worker count used for LPT sharding (`workers.max(1)`).
+    /// Number of workers that share each wave, at least one.
     pub workers: usize,
     /// Whether live `Claimed`/`Running` nodes were fenced into `waits`.
     pub fence_active: bool,

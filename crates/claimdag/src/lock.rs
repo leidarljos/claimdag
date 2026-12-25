@@ -1,4 +1,4 @@
-//! One mutator at a time across processes: an advisory lock on the graph
+//! One writer at a time across processes: an advisory lock on the graph
 //! directory, held from load to save.
 
 use std::fs::{File, OpenOptions};
@@ -84,8 +84,8 @@ fn next_backoff(backoff_us: u64, rng: &mut u64) -> (u64, u64) {
     (sleep_us, next_us)
 }
 
-/// The lock, released on drop. While it is held the file holds this
-/// process's pid, so a writer left waiting can name it.
+/// The lock, released on drop. While it is held the file holds the id of
+/// this process, so a writer left waiting can name it.
 pub struct Lock {
     file: File,
 }
@@ -99,16 +99,17 @@ impl Drop for Lock {
 }
 
 /// Take the exclusive lock on `dir/lock`, creating the directory, and write
-/// this process's pid into it. Waits a bounded time while another process
-/// holds it. A default location is made private. One another user owns is
-/// still locked, and the warning from [`prepare`] is recorded.
+/// the id of this process into it. Waits a bounded time while another
+/// process holds it. A default location is made private. One another user
+/// owns is still locked, and the warning from [`prepare`] is recorded.
 ///
 /// # Errors
 ///
 /// Fails when the directory or the lock file cannot be created, the lock
 /// cannot be taken or is still held when the wait runs out (the one line
-/// names the holder's pid and how to release it). A default location another
-/// user owns is still locked, and [`prepare`] records `not-owner`.
+/// names the process that holds it and how to release it). A default
+/// location another user owns is still locked, and [`prepare`] records
+/// `not-owner`.
 pub fn lock_dir(dir: &Path) -> Result<Lock, String> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     let uid = unsafe { libc::geteuid() };

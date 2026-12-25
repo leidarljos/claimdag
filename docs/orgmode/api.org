@@ -2,8 +2,8 @@
 #+description: Public items of the claimdag crate, generated from the Rust sources.
 #+options: toc:nil num:nil
 
-The items below are the public surface of the =claimdag= library, read from
-the crate sources. =cargo doc --no-deps -p claimdag= writes the same items
+This page lists the public items of the =claimdag= library, read from the
+crate sources. =cargo doc --no-deps -p claimdag= writes the same items
 as HTML. =docs/build.sh= and the docs-site workflow copy that HTML to
 =rustdoc/claimdag/index.html= next to this page.
 
@@ -18,14 +18,14 @@ server are the [[file:howto.org][how-to guides]].
 
 claimdag: CAS claim/complete on a DAG.
 
-The host process is the sole mutator. Snapshot is unpacked Cap'n =work.bin= (mmap).
+Only the host process writes the graph. The snapshot is =work.bin=, an unpacked Cap'n Proto message that readers map.
 
 
 * Re-exports
 
 Each name is what a downstream crate writes after =claimdag::=.
 
-** ClaimShard
+** =ClaimShard=
 
 #+begin_src rust
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,7 +44,7 @@ Fields:
 - =pub critical: bool=: Whether this shard contains at least one CPM-critical node.
 - =pub has_unscoped: bool=: Whether any node in this shard has no declared resource scopes.
 
-** ClaimWait
+** =ClaimWait=
 
 #+begin_src rust
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +60,7 @@ Fields:
 - =pub holders: Vec<WorkId>=: Blocking holder IDs, sorted and deduplicated.
 - =pub shared: Vec<String>=: Colliding resource scopes or blocking dependency IDs, sorted and deduplicated.
 
-** ClaimWave
+** =ClaimWave=
 
 #+begin_src rust
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,7 +77,7 @@ Fields:
 - =pub total_weight: u64=: Sum of shard weights across this wave.
 - =pub max_shard_weight: u64=: Maximum weight of any single shard in this wave.
 
-** ClaimWavePlan
+** =ClaimWavePlan=
 
 #+begin_src rust
 #[derive(Debug, Clone, PartialEq)]
@@ -89,14 +89,14 @@ Complete conflict-clustered, K-worker LPT wave schedule over active nodes.
 
 Fields:
 
-- =pub workers: usize=: Effective worker count used for LPT sharding (=workers.max(1)=).
+- =pub workers: usize=: Number of workers that share each wave, at least one.
 - =pub fence_active: bool=: Whether live =Claimed=/=Running= nodes were fenced into =waits=.
 - =pub waves: Vec<ClaimWave>=: Ordered execution waves of conflict-free shards.
 - =pub waits: Vec<ClaimWait>=: Nodes waiting on live claims (by resource conflict or dependency).
 - =pub unscoped: Vec<WorkId>=: Free nodes with no declared resource scopes.
 - =pub cpm: ScheduleReport=: CPM schedule report over the scheduled (free) nodes.
 
-** LeaseStatus
+** =LeaseStatus=
 
 #+begin_src rust
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,7 +118,7 @@ Fields:
 - =pub stale: bool=
 - =pub summary: String=
 
-** NodeSchedule
+** =NodeSchedule=
 
 #+begin_src rust
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,14 +134,14 @@ Fields:
 - =pub summary: String=
 - =pub es: u32=: Earliest start time.
 - =pub ef: u32=: Earliest finish time (=es + weight=).
-- =pub ls: u32=: Latest start time without delaying the overall makespan.
-- =pub lf: u32=: Latest finish time without delaying the overall makespan.
-- =pub total_float: u32=: Total float (=ls - es=): maximum delay before slipping the makespan.
+- =pub ls: u32=: Latest start time that does not delay the whole schedule.
+- =pub lf: u32=: Latest finish time that does not delay the whole schedule.
+- =pub total_float: u32=: Total float (=ls - es=): how long the node can wait before the whole schedule slips.
 - =pub free_float: u32=: Free float: maximum delay before slipping any immediate successor's =es=.
 - =pub critical: bool=: Whether this node sits on a critical path (~total_float == 0~).
 - =pub wave: u32=: Zero-based topological execution wave index.
 
-** ScheduleReport
+** =ScheduleReport=
 
 #+begin_src rust
 #[derive(Debug, Clone, PartialEq)]
@@ -164,7 +164,7 @@ Fields:
 - =pub has_cycle: bool=: Whether any dependency cycle was found. Cycle nodes are still listed and do not panic the schedule.
 - =pub cycle_nodes: Vec<WorkId>=: Nodes that participate in a dependency cycle, sorted by id.
 
-** role_affinity_tier
+** =role_affinity_tier=
 
 #+begin_src rust
 #[must_use]
@@ -173,11 +173,11 @@ pub fn role_affinity_tier(node_role: WorkRole, worker_role: WorkRole) -> u8
 
 Affinity tier of a work node to a worker's role:
 
-- 0: Exact match (node.role == worker_role), or both are Unset/General
-- 1: Flexible match (node.role is Unset/General, or worker_role is Unset/General)
+- 0: Exact match (~node_role == worker_role~), or both are =Unset= or =General=
+- 1: Flexible match (one of the two is =Unset= or =General=)
 - 2: Mismatched specialization (e.g. Explorer assigned to Verifier when alternatives exist)
 
-** Absent
+** =Absent=
 
 #+begin_src rust
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,7 +194,7 @@ Variants:
 - =NoSnapshot=: A directory with no snapshot in it.
 - =Unreadable=: A snapshot that could not be parsed, and the reason given.
 
-** EdgeKind
+** =EdgeKind=
 
 #+begin_src rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,7 +214,7 @@ Variants:
 - =History=
 - =Advisory=
 
-*** EdgeKind::blocks
+*** =EdgeKind::blocks=
 
 #+begin_src rust
 #[must_use]
@@ -224,21 +224,21 @@ pub fn blocks(self) -> bool
 Whether this edge makes the child wait.
 
 
-*** EdgeKind::as_str
+*** =EdgeKind::as_str=
 
 #+begin_src rust
 #[must_use]
 pub fn as_str(self) -> &'static str
 #+end_src
 
-*** EdgeKind::parse_str
+*** =EdgeKind::parse_str=
 
 #+begin_src rust
 #[must_use]
 pub fn parse_str(s: &str) -> Option<Self>
 #+end_src
 
-** Fault
+** =Fault=
 
 #+begin_src rust
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -255,14 +255,14 @@ Variants:
 - =Cycle=: =node= is on the cycle. For a refused link, it is the child that would have gained the edge.
 - =Msg=: A refusal whose text is already the whole message.
 
-** WorkFields
+** =WorkFields=
 
 #+begin_src rust
 #[derive(Debug, Clone, Copy)]
 pub struct WorkFields<'a>
 #+end_src
 
-The fields an upsert sets on a node.
+The fields that =WorkGraph::upsert= sets on a node.
 
 
 Fields:
@@ -274,14 +274,14 @@ Fields:
 - =pub actor: WorkId=: Who is asking, for the ledger.
 - =pub summary: &'a str=: The one open text field.
 
-** WorkGraph
+** =WorkGraph=
 
 #+begin_src rust
 #[derive(Debug, Default)]
 pub struct WorkGraph
 #+end_src
 
-*** WorkGraph::schedule_report
+*** =WorkGraph::schedule_report=
 
 #+begin_src rust
 #[must_use]
@@ -291,7 +291,7 @@ pub fn schedule_report(&self) -> ScheduleReport
 Compute full CPM schedule (=ES=, =EF=, =LS=, =LF=, total float, free float, critical path, topological waves, Brent =W/D= ratio, and Aho-Garey-Ullman transitive reduction redundant edges) over all active (non-terminal, non-archived) nodes using each node's =weight.max(1)=.
 
 
-*** WorkGraph::schedule_and_waves
+*** =WorkGraph::schedule_and_waves=
 
 #+begin_src rust
 #[must_use]
@@ -305,7 +305,7 @@ pub fn schedule_and_waves(
 Schedule and, when =workers= is set, the K-worker wave plan, sharing one active-node pass. With fencing off, the plan's CPM is the schedule, so the graph is not analyzed twice.
 
 
-*** WorkGraph::wave_plan
+*** =WorkGraph::wave_plan=
 
 #+begin_src rust
 #[must_use]
@@ -317,13 +317,13 @@ Compute a conflict-clustered, K-worker LPT wave schedule over active (non-termin
 When =fence_active= is =true=, currently =Claimed= and =Running= nodes are treated as live resource holds so conflicting or dependent active nodes are fenced into =ClaimWavePlan::waits=.
 
 
-*** WorkGraph::now
+*** =WorkGraph::now=
 
 #+begin_src rust
 pub fn now() -> u64
 #+end_src
 
-*** WorkGraph::mint_id
+*** =WorkGraph::mint_id=
 
 #+begin_src rust
 pub fn mint_id(&mut self, kind: WorkKind, parent: WorkId, summary: &str) -> WorkId
@@ -332,13 +332,13 @@ pub fn mint_id(&mut self, kind: WorkKind, parent: WorkId, summary: &str) -> Work
 Mint a new work id (xxh3 family). Deterministic from seq + salt.
 
 
-*** WorkGraph::get
+*** =WorkGraph::get=
 
 #+begin_src rust
 pub fn get(&self, id: WorkId) -> Option<&WorkNode>
 #+end_src
 
-*** WorkGraph::pruned
+*** =WorkGraph::pruned=
 
 #+begin_src rust
 #[must_use]
@@ -348,22 +348,22 @@ pub fn pruned(&self, id: WorkId) -> Option<WorkStatus>
 The status a node finished with before prune dropped it. =None= for a node the graph holds, never had, or pruned too long ago to remember.
 
 
-*** WorkGraph::list
+*** =WorkGraph::list=
 
 #+begin_src rust
 pub fn list(&self) -> Vec<&WorkNode>
 #+end_src
 
-*** WorkGraph::list_view
+*** =WorkGraph::list_view=
 
 #+begin_src rust
 pub fn list_view(&self, show_terminal: bool, show_archived: bool) -> Vec<&WorkNode>
 #+end_src
 
-Default live view hides terminal and archived nodes.
+The live nodes, newest first. A flag adds the terminal nodes, and another the archived ones.
 
 
-*** WorkGraph::warnings
+*** =WorkGraph::warnings=
 
 #+begin_src rust
 #[must_use]
@@ -373,16 +373,16 @@ pub fn warnings(&self) -> &[String]
 Warnings recorded on this graph since it was loaded, oldest first.
 
 
-*** WorkGraph::upsert
+*** =WorkGraph::upsert=
 
 #+begin_src rust
 pub fn upsert(&mut self, mut id: WorkId, fields: WorkFields<'_>) -> Result<WorkId, String>
 #+end_src
 
-What an upsert is asserting about a node.
+Write =fields= on the node =id=, and make the node when the graph has none with that id. A zero =id= asks for a new one.
 
 
-*** WorkGraph::upsert_with_schedule
+*** =WorkGraph::upsert_with_schedule=
 
 #+begin_src rust
 pub fn upsert_with_schedule(
@@ -397,7 +397,7 @@ pub fn upsert_with_schedule(
 Create or update a node, optionally setting scheduling =weight= (>= 1) and/or =resources= scopes. Passing =None= leaves an existing node's stored value unchanged (and uses defaults ~weight = 1~, ~resources = []~ for a new node).
 
 
-*** WorkGraph::set_weight
+*** =WorkGraph::set_weight=
 
 #+begin_src rust
 pub fn set_weight(&mut self, id: WorkId, weight: u64, actor: WorkId) -> Result<(), String>
@@ -406,7 +406,7 @@ pub fn set_weight(&mut self, id: WorkId, weight: u64, actor: WorkId) -> Result<(
 Set the work weight / duration estimate for a non-terminal node. Weight must be at least 1.
 
 
-*** WorkGraph::set_resources
+*** =WorkGraph::set_resources=
 
 #+begin_src rust
 pub fn set_resources(
@@ -420,7 +420,7 @@ pub fn set_resources(
 Replace the resource scopes declared on a non-terminal node.
 
 
-*** WorkGraph::link_dep
+*** =WorkGraph::link_dep=
 
 #+begin_src rust
 pub fn link_dep(&mut self, parent: WorkId, child: WorkId, actor: WorkId) -> Result<(), String>
@@ -431,7 +431,7 @@ Record a hard edge: =parent= finishes before =child=.
 The call shape from before kinds. =WorkGraph::link_edge= takes the kind.
 
 
-*** WorkGraph::link_edge
+*** =WorkGraph::link_edge=
 
 #+begin_src rust
 pub fn link_edge(
@@ -448,7 +448,7 @@ Record an edge of =kind= from =parent= to =child=.
 A blocking kind that would close a cycle is =Fault::Cycle= and the graph is left as it was. An advisory edge is stored and does not order anything, so it is never a cycle.
 
 
-*** WorkGraph::unlink_dep
+*** =WorkGraph::unlink_dep=
 
 #+begin_src rust
 pub fn unlink_dep(
@@ -462,7 +462,7 @@ pub fn unlink_dep(
 Drop an edge. A missing edge is Ok.
 
 
-*** WorkGraph::critical_depth
+*** =WorkGraph::critical_depth=
 
 #+begin_src rust
 #[must_use]
@@ -472,7 +472,7 @@ pub fn critical_depth(&self) -> HashMap<WorkId, u32>
 The longest chain of unfinished work below each node, unit cost: the list-scheduling priority (Hu, doi:10.1287/opre.9.6.841; Graham, doi:10.1137/0117039). Finished and archived nodes count for nothing.
 
 
-*** WorkGraph::critical_depth_of
+*** =WorkGraph::critical_depth_of=
 
 #+begin_src rust
 #[must_use]
@@ -484,7 +484,7 @@ Critical depth (longest chain of unfinished, unarchived work waiting below =id=)
 One CSR pass over the whole graph. A per-node walk that re-scans each child's dependency list is quadratic on a dense graph, and a list of rows would pay it once per row.
 
 
-*** WorkGraph::ready_view
+*** =WorkGraph::ready_view=
 
 #+begin_src rust
 #[must_use]
@@ -494,7 +494,7 @@ pub fn ready_view(&self) -> Vec<&WorkNode>
 The nodes a seat may take right now: unblocked and unfinished, the predicate =claim= enforces. Deepest chain first, then most recently touched, then id.
 
 
-*** WorkGraph::ready_view_with_depths
+*** =WorkGraph::ready_view_with_depths=
 
 #+begin_src rust
 #[must_use]
@@ -504,7 +504,7 @@ pub fn ready_view_with_depths(&self) -> Vec<(&WorkNode, u32)>
 Like =WorkGraph::ready_view=, returning each ready node paired with its critical depth from the same single pass.
 
 
-*** WorkGraph::ready_view_hrrn
+*** =WorkGraph::ready_view_hrrn=
 
 #+begin_src rust
 #[must_use]
@@ -516,7 +516,7 @@ Anti-starvation ready queue using Highest Response Ratio Next (HRRN): priority ~
 Preserves critical-path urgency when work is fresh while guaranteeing that long-waiting shallow nodes eventually overtake newly arriving deep chains and never starve.
 
 
-*** WorkGraph::ready_view_hrrn_with_depths
+*** =WorkGraph::ready_view_hrrn_with_depths=
 
 #+begin_src rust
 #[must_use]
@@ -526,7 +526,7 @@ pub fn ready_view_hrrn_with_depths(&self, aging_secs: u64) -> Vec<(&WorkNode, u3
 Like =WorkGraph::ready_view_hrrn=, returning each ready node paired with its critical depth from the same single pass.
 
 
-*** WorkGraph::ready_view_balanced
+*** =WorkGraph::ready_view_balanced=
 
 #+begin_src rust
 #[must_use]
@@ -543,10 +543,10 @@ Ready nodes ordered by balanced suitability for =(role, assignee)=:
 - 1. Critical depth slack bands: candidates within =slack= of the maximum critical depth form Band 0, preserving critical-path progress.
 - 2. Role affinity: exact match (tier 0) before general/unset (tier 1) before mismatched specialization (tier 2).
 - 3. Worker dispersion / Power-of-Two choices: pseudo-random hash ranking seeded by worker identity so concurrent workers naturally inspect distinct candidates without central lock contention.
-- 4. Starvation prevention: older ready nodes (updated_unix) are prioritized.
+- 4. Starvation prevention: older ready nodes (=updated_unix=) are prioritized.
 - 5. Deterministic tie-break by node id.
 
-*** WorkGraph::ready_view_balanced_with_depths
+*** =WorkGraph::ready_view_balanced_with_depths=
 
 #+begin_src rust
 #[must_use]
@@ -561,7 +561,7 @@ pub fn ready_view_balanced_with_depths(
 Like =WorkGraph::ready_view_balanced=, returning each ready node paired with its critical depth from the same single pass.
 
 
-*** WorkGraph::select_balanced_ready
+*** =WorkGraph::select_balanced_ready=
 
 #+begin_src rust
 #[must_use]
@@ -576,7 +576,7 @@ pub fn select_balanced_ready(
 Pick the single best candidate ready node for =(role, assignee)= using Mitzenmacher's Power of Two Random Choices over the top critical-slack candidate pool.
 
 
-*** WorkGraph::claim
+*** =WorkGraph::claim=
 
 #+begin_src rust
 pub fn claim(
@@ -587,7 +587,7 @@ pub fn claim(
     ) -> Result<u64, String>
 #+end_src
 
-*** WorkGraph::claim_next
+*** =WorkGraph::claim_next=
 
 #+begin_src rust
 pub fn claim_next(
@@ -603,7 +603,7 @@ Atomically find and claim the best ready work node for =assignee= matching =role
 Avoids CAS stampedes and two-phase check-then-act race conditions by combining candidate selection and state transition into one atomic step under the graph lock.
 
 
-*** WorkGraph::reclaim
+*** =WorkGraph::reclaim=
 
 #+begin_src rust
 pub fn reclaim(&mut self, lease_secs: u64) -> Vec<WorkId>
@@ -612,7 +612,7 @@ pub fn reclaim(&mut self, lease_secs: u64) -> Vec<WorkId>
 Return every claim quiet for longer than =lease_secs= to =Ready=, bumping the generation so a holder that wakes later is fenced. Returns the nodes handed back, oldest first.
 
 
-*** WorkGraph::release
+*** =WorkGraph::release=
 
 #+begin_src rust
 pub fn release(&mut self, id: WorkId, actor: WorkId) -> Result<u64, String>
@@ -623,7 +623,7 @@ Hand one claim back on purpose. The node returns to =ready=, the assignee clears
 A node prune dropped after it finished is held by nobody already, so releasing it succeeds, changes nothing, and answers generation 0; =WorkGraph::pruned= says which status it finished with.
 
 
-*** WorkGraph::release_forced
+*** =WorkGraph::release_forced=
 
 #+begin_src rust
 pub fn release_forced(&mut self, id: WorkId) -> Result<(u64, WorkId), String>
@@ -632,7 +632,7 @@ pub fn release_forced(&mut self, id: WorkId) -> Result<(u64, WorkId), String>
 Hand a claim back whoever holds it. The ledger records the op as =release-forced=. Returns the new generation and the holder it was taken from, so the caller can log both.
 
 
-*** WorkGraph::reopen
+*** =WorkGraph::reopen=
 
 #+begin_src rust
 pub fn reopen(&mut self, id: WorkId, actor: WorkId) -> Result<u64, String>
@@ -641,7 +641,7 @@ pub fn reopen(&mut self, id: WorkId, actor: WorkId) -> Result<u64, String>
 Bring a terminal node back to =ready=, generation moved, so work on the same tracker id can be taken again: a new sitting on old work. The snapshot keeps no history of operations, so nothing on disk records the earlier completion; see =WorkLedgerEntry=.
 
 
-*** WorkGraph::renew
+*** =WorkGraph::renew=
 
 #+begin_src rust
 pub fn renew(&mut self, id: WorkId, actor: WorkId) -> Result<u64, String>
@@ -650,7 +650,7 @@ pub fn renew(&mut self, id: WorkId, actor: WorkId) -> Result<u64, String>
 Move the lease forward. The generation stays: a renewal keeps the same owner.
 
 
-*** WorkGraph::heartbeat
+*** =WorkGraph::heartbeat=
 
 #+begin_src rust
 pub fn heartbeat(
@@ -666,7 +666,7 @@ Strict Kleppmann-fenced lease heartbeat: refuses unless =actor= is non-zero, mat
 Unlike =Self::renew=, a stale or mismatched worker is strictly refused and cannot extend another holder's lease.
 
 
-*** WorkGraph::lease_diagnostics
+*** =WorkGraph::lease_diagnostics=
 
 #+begin_src rust
 #[must_use]
@@ -676,13 +676,13 @@ pub fn lease_diagnostics(&self, lease_secs: u64) -> Vec<crate::cpm::LeaseStatus>
 Live lease diagnostics for every currently =Claimed= or =Running= node, sorted by elapsed quiet time descending (most urgent / stale first).
 
 
-*** WorkGraph::set_running
+*** =WorkGraph::set_running=
 
 #+begin_src rust
 pub fn set_running(&mut self, id: WorkId, actor: WorkId) -> Result<(), String>
 #+end_src
 
-*** WorkGraph::complete
+*** =WorkGraph::complete=
 
 #+begin_src rust
 pub fn complete(
@@ -700,7 +700,7 @@ Finish a node. =expected_gen= is the fencing token from the claim: the generatio
 A node prune dropped after it finished is as finished as it gets, so completing it again succeeds and changes nothing, as it does for a terminal node still in the graph; =WorkGraph::pruned= says which status it finished with.
 
 
-*** WorkGraph::complete_forced
+*** =WorkGraph::complete_forced=
 
 #+begin_src rust
 pub fn complete_forced(
@@ -715,25 +715,25 @@ pub fn complete_forced(
 Finish a node whoever holds it. Dependencies and =expected_gen= are still checked. The ledger records the op as =complete-forced=. Returns the holder the node had, so the caller can log it.
 
 
-*** WorkGraph::archive
+*** =WorkGraph::archive=
 
 #+begin_src rust
 pub fn archive(&mut self, id: WorkId, actor: WorkId) -> Result<(), String>
 #+end_src
 
-*** WorkGraph::unarchive
+*** =WorkGraph::unarchive=
 
 #+begin_src rust
 pub fn unarchive(&mut self, id: WorkId, actor: WorkId) -> Result<(), String>
 #+end_src
 
-*** WorkGraph::verify
+*** =WorkGraph::verify=
 
 #+begin_src rust
 pub fn verify(&self) -> Result<(), Fault>
 #+end_src
 
-*** WorkGraph::open_dir
+*** =WorkGraph::open_dir=
 
 #+begin_src rust
 pub fn open_dir(dir: &Path) -> Result<Self, Absent>
@@ -742,7 +742,7 @@ pub fn open_dir(dir: &Path) -> Result<Self, Absent>
 The graph in a directory, or why there is none: no directory, an unreadable snapshot, or an empty graph. Readers need the difference.
 
 
-*** WorkGraph::load_for_write
+*** =WorkGraph::load_for_write=
 
 #+begin_src rust
 pub fn load_for_write(dir: &Path) -> Result<Self, Absent>
@@ -757,7 +757,7 @@ The graph a writer starts from: empty when the seat has none yet, and refused wh
 =Absent::Unreadable= when =work.bin= exists and does not parse.
 
 
-*** WorkGraph::load_dir
+*** =WorkGraph::load_dir=
 
 #+begin_src rust
 pub fn load_dir(dir: &Path) -> Self
@@ -766,7 +766,7 @@ pub fn load_dir(dir: &Path) -> Self
 The graph in a directory, empty when there is none or it cannot be read. A writer wants =WorkGraph::load_for_write=, a reader =WorkGraph::open_dir=.
 
 
-*** WorkGraph::save_dir
+*** =WorkGraph::save_dir=
 
 #+begin_src rust
 pub fn save_dir(&self, dir: &Path) -> Result<(), String>
@@ -775,7 +775,7 @@ pub fn save_dir(&self, dir: &Path) -> Result<(), String>
 Atomic replace of =$dir/work.bin= (unpacked Cap'n), optional =$dir/schedule.tsv= for non-default scheduling fields, then the nodes prune dropped onto =pruned.log=.
 
 
-** WorkKind
+** =WorkKind=
 
 #+begin_src rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -790,19 +790,19 @@ Variants:
 - =Task=
 - =Molecule=
 
-*** WorkKind::as_str
+*** =WorkKind::as_str=
 
 #+begin_src rust
 pub fn as_str(self) -> &'static str
 #+end_src
 
-*** WorkKind::parse_str
+*** =WorkKind::parse_str=
 
 #+begin_src rust
 pub fn parse_str(s: &str) -> Option<Self>
 #+end_src
 
-** WorkLedgerEntry
+** =WorkLedgerEntry=
 
 #+begin_src rust
 #[derive(Debug, Clone)]
@@ -822,7 +822,7 @@ Fields:
 - =pub actor: WorkId=
 - =pub op: &'static str=: Closed op tag (static str interned as &'static str in practice).
 
-** WorkNode
+** =WorkNode=
 
 #+begin_src rust
 #[derive(Debug, Clone)]
@@ -838,17 +838,17 @@ Fields:
 - =pub assignee: WorkId=
 - =pub parent: WorkId=
 - =pub deps: Vec<WorkId>=
-- =pub dep_kinds: Vec<EdgeKind>=: Kind of each =deps= entry, in the same order. A missing slot is hard, which is what a snapshot written before kinds stores.
+- =pub dep_kinds: Vec<EdgeKind>=: Kind of each =deps= entry, in the same order. A missing slot is hard: a snapshot written before kinds has none.
 - =pub cas_gen: u64=
 - =pub created_unix: u64=
 - =pub updated_unix: u64=
 - =pub finished_unix: u64=
 - =pub summary: String=: Sole open-content field (writer-owned length).
-- =pub archived: bool=: Soft hide. Only legal on a terminal node.
+- =pub archived: bool=: Kept out of the default list. Only legal on a terminal node.
 - =pub weight: u64=: Estimated work weight / duration for weighted CPM and wave scheduling (default 1).
 - =pub resources: Vec<String>=: Resource scopes touched by this node (e.g. =crates/foo=, =target:gpu=).
 
-*** WorkNode::kind_at
+*** =WorkNode::kind_at=
 
 #+begin_src rust
 #[must_use]
@@ -858,7 +858,7 @@ pub fn kind_at(&self, index: usize) -> EdgeKind
 The kind of =deps[index]=. A slot that was not stored is hard.
 
 
-*** WorkNode::blocking
+*** =WorkNode::blocking=
 
 #+begin_src rust
 pub fn blocking(&self) -> impl Iterator<Item = WorkId> + '_
@@ -867,7 +867,7 @@ pub fn blocking(&self) -> impl Iterator<Item = WorkId> + '_
 Dependencies that order this node. Advisory edges are not among them.
 
 
-** WorkRole
+** =WorkRole=
 
 #+begin_src rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -884,19 +884,19 @@ Variants:
 - =Orchestrator=
 - =General=
 
-*** WorkRole::as_str
+*** =WorkRole::as_str=
 
 #+begin_src rust
 pub fn as_str(self) -> &'static str
 #+end_src
 
-*** WorkRole::parse_str
+*** =WorkRole::parse_str=
 
 #+begin_src rust
 pub fn parse_str(s: &str) -> Option<Self>
 #+end_src
 
-** WorkStatus
+** =WorkStatus=
 
 #+begin_src rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -917,25 +917,25 @@ Variants:
 - =Failed=
 - =Cancelled=
 
-*** WorkStatus::as_str
+*** =WorkStatus::as_str=
 
 #+begin_src rust
 pub fn as_str(self) -> &'static str
 #+end_src
 
-*** WorkStatus::parse_str
+*** =WorkStatus::parse_str=
 
 #+begin_src rust
 pub fn parse_str(s: &str) -> Option<Self>
 #+end_src
 
-*** WorkStatus::is_terminal
+*** =WorkStatus::is_terminal=
 
 #+begin_src rust
 pub fn is_terminal(self) -> bool
 #+end_src
 
-** CYCLE_EXIT
+** =CYCLE_EXIT=
 
 #+begin_src rust
 pub const CYCLE_EXIT: i32 = 3
@@ -944,16 +944,16 @@ pub const CYCLE_EXIT: i32 = 3
 Process status for =Fault::Cycle=. 1 is every other refusal, 2 is arguments the command line could not read.
 
 
-** SCHEDULE_FILE
+** =SCHEDULE_FILE=
 
 #+begin_src rust
 pub const SCHEDULE_FILE: &str = "schedule.tsv"
 #+end_src
 
-Sidecar metadata file beside =work.bin= storing non-default scheduling fields (=weight= and =resources=). Omitted when every node uses the defaults (~weight == 1~ and empty =resources=), keeping =work.bin= byte-identical to earlier releases.
+The file beside =work.bin= for scheduling fields that differ from the default (=weight= and =resources=). It is absent when every node has the defaults (~weight == 1~ and empty =resources=), so =work.bin= has the bytes earlier releases wrote.
 
 
-** SNAP_FILE
+** =SNAP_FILE=
 
 #+begin_src rust
 pub const SNAP_FILE: &str = crate::snap::SNAP_BIN
@@ -962,7 +962,7 @@ pub const SNAP_FILE: &str = crate::snap::SNAP_BIN
 Snapshot filename under the host state dir (unpacked Cap'n, mmap).
 
 
-** mint_work_id
+** =mint_work_id=
 
 #+begin_src rust
 pub fn mint_work_id(
@@ -978,7 +978,7 @@ pub fn mint_work_id(
 Same length-prefixed xxh3 family the seat already minted with.
 
 
-** WorkId
+** =WorkId=
 
 #+begin_src rust
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -993,13 +993,13 @@ Fields:
 - =pub hi: u64=
 - =pub lo: u64=
 
-*** WorkId::is_zero
+*** =WorkId::is_zero=
 
 #+begin_src rust
 pub fn is_zero(self) -> bool
 #+end_src
 
-*** WorkId::to_hex
+*** =WorkId::to_hex=
 
 #+begin_src rust
 pub fn to_hex(self) -> String
@@ -1008,31 +1008,31 @@ pub fn to_hex(self) -> String
 32 lowercase hex chars. Off-disk / CLI only.
 
 
-*** WorkId::from_hex
+*** =WorkId::from_hex=
 
 #+begin_src rust
 pub fn from_hex(s: &str) -> Option<Self>
 #+end_src
 
-*** WorkId::to_be_bytes
+*** =WorkId::to_be_bytes=
 
 #+begin_src rust
 pub fn to_be_bytes(self) -> [u8
 #+end_src
 
-*** WorkId::from_u128
+*** =WorkId::from_u128=
 
 #+begin_src rust
 pub fn from_u128(v: u128) -> Self
 #+end_src
 
-*** WorkId::to_u128
+*** =WorkId::to_u128=
 
 #+begin_src rust
 pub fn to_u128(self) -> u128
 #+end_src
 
-** append_warn
+** =append_warn=
 
 Source name: =label::append=.
 
@@ -1043,7 +1043,7 @@ pub fn append(dir: &Path, text: &str)
 Append =text= to =warn.log=. A directory that cannot take the file is skipped: the caller has already shown the line where a seat reads it.
 
 
-** emit_warn
+** =emit_warn=
 
 Source name: =label::emit=.
 
@@ -1054,7 +1054,7 @@ pub fn emit(dir: &Path, text: &str)
 Show =text= on stderr and append it to =warn.log=.
 
 
-** warn_line
+** =warn_line=
 
 Source name: =label::line=.
 
@@ -1066,7 +1066,7 @@ pub fn line(rule: &str, detail: &str) -> String
 One warning a seat can read.
 
 
-** WARN_LOG
+** =WARN_LOG=
 
 Source name: =label::FILE=.
 
@@ -1077,7 +1077,7 @@ pub const FILE: &str = "warn.log"
 The file beside =work.bin= that keeps these lines, oldest first.
 
 
-** locate
+** =locate=
 
 #+begin_src rust
 #[must_use]
@@ -1087,7 +1087,7 @@ pub fn locate(explicit: Option<PathBuf>) -> Located
 Every location this seat would look in, and the one it uses.
 
 
-** resolve_dir
+** =resolve_dir=
 
 #+begin_src rust
 #[must_use]
@@ -1101,7 +1101,7 @@ Where the work graph lives when the caller does not say.
 Unless =--dir= or =CLAIMDAG_DIR= named the directory, says on stderr which graph it uses when another location holds one too, once.
 
 
-** Located
+** =Located=
 
 #+begin_src rust
 #[derive(Debug, Clone)]
@@ -1111,7 +1111,7 @@ pub struct Located
 Every location a seat would look in, in the order it tries them, and the one it uses. Printed, one line per location: the directory, whether it is in use, holds work or has no graph, and the rule that named it.
 
 
-*** Located::dir
+*** =Located::dir=
 
 #+begin_src rust
 #[must_use]
@@ -1121,7 +1121,7 @@ pub fn dir(&self) -> &Path
 The graph directory in use.
 
 
-*** Located::move_graph
+*** =Located::move_graph=
 
 #+begin_src rust
 pub fn move_graph(&self) -> Result<Option<(PathBuf, PathBuf)>, String>
@@ -1134,7 +1134,7 @@ Move the graph in use into the first default, when the defaults picked a later o
 Fails when either directory cannot be made or locked, or a file in it cannot be moved.
 
 
-** decode_node_capnp
+** =decode_node_capnp=
 
 #+begin_src rust
 pub fn decode_node_capnp(bytes: &[u8]) -> Result<WorkNode, String>
@@ -1143,7 +1143,7 @@ pub fn decode_node_capnp(bytes: &[u8]) -> Result<WorkNode, String>
 Decode a single binary Cap'n Proto =Node= message.
 
 
-** decode_nodes_capnp
+** =decode_nodes_capnp=
 
 #+begin_src rust
 pub fn decode_nodes_capnp(bytes: &[u8]) -> Result<Vec<WorkNode>, String>
@@ -1152,7 +1152,7 @@ pub fn decode_nodes_capnp(bytes: &[u8]) -> Result<Vec<WorkNode>, String>
 Decode a binary Cap'n Proto =Snap= message back into its nodes.
 
 
-** encode_node_capnp
+** =encode_node_capnp=
 
 #+begin_src rust
 pub fn encode_node_capnp(node: &WorkNode) -> Result<Vec<u8>, String>
@@ -1161,7 +1161,7 @@ pub fn encode_node_capnp(node: &WorkNode) -> Result<Vec<u8>, String>
 Encode a single node as a binary Cap'n Proto =Node= message.
 
 
-** encode_nodes_capnp
+** =encode_nodes_capnp=
 
 #+begin_src rust
 pub fn encode_nodes_capnp(nodes: &[&WorkNode]) -> Result<Vec<u8>, String>
@@ -1170,13 +1170,13 @@ pub fn encode_nodes_capnp(nodes: &[&WorkNode]) -> Result<Vec<u8>, String>
 Encode a slice of nodes as a binary Cap'n Proto =Snap= message.
 
 
-** SNAP_BIN
+** =SNAP_BIN=
 
 #+begin_src rust
 pub const SNAP_BIN: &str = "work.bin"
 #+end_src
 
-** DEFAULT_LEASE_SECS
+** =DEFAULT_LEASE_SECS=
 
 #+begin_src rust
 pub const DEFAULT_LEASE_SECS: u64 = 900
@@ -1187,25 +1187,25 @@ How long a claim stands before anybody may take it back, in seconds. One value f
 A sitting does not renew while its holder still runs, so this is how long a gone holder may stay quiet before the next sitting hands the claim back. On an Intel Xeon (family 6, model 207, 8 cores), at e0f79d7, five runs of =ljos sitting ISSUE --verbose= (ljos 0.37.0, vissue 0.23.1, deedar 0.6.1, this claimdag, ~PACKSET_URL=off~, ~LJOS_TRACKER_GIT=off~) put the longest section at ~== doctor~, 242.9 ms median (242.2 to 243.1), and the whole sitting at 541 ms. One sitting on a graph of 4096 nodes took 162 ms to list that graph and reclaim, still under the doctor. Fifteen minutes is many of those sittings, so one that is still printing stays inside the lease. A crashed holder gives the node back the same day, and gives back the one claim its assignee is allowed. The measured step is under this, so the value stays 900.
 
 
-** lock_dir
+** =lock_dir=
 
 #+begin_src rust
 pub fn lock_dir(dir: &Path) -> Result<Lock, String>
 #+end_src
 
-Take the exclusive lock on =dir/lock=, creating the directory, and write this process's pid into it. Waits a bounded time while another process holds it. A default location is made private. One another user owns is still locked, and the warning from =prepare= is recorded.
+Take the exclusive lock on =dir/lock=, creating the directory, and write the id of this process into it. Waits a bounded time while another process holds it. A default location is made private. One another user owns is still locked, and the warning from =prepare= is recorded.
 
 *Errors*
 
-Fails when the directory or the lock file cannot be created, the lock cannot be taken or is still held when the wait runs out (the one line names the holder's pid and how to release it). A default location another user owns is still locked, and =prepare= records =not-owner=.
+Fails when the directory or the lock file cannot be created, the lock cannot be taken or is still held when the wait runs out (the one line names the process that holds it and how to release it). A default location another user owns is still locked, and =prepare= records =not-owner=.
 
 
 * Module =lock=
 
-One mutator at a time across processes: an advisory lock on the graph directory, held from load to save.
+One writer at a time across processes: an advisory lock on the graph directory, held from load to save.
 
 
-** lock::Lock
+** =lock::Lock=
 
 Source name: =lock::Lock=.
 
@@ -1213,10 +1213,10 @@ Source name: =lock::Lock=.
 pub struct Lock
 #+end_src
 
-The lock, released on drop. While it is held the file holds this process's pid, so a writer left waiting can name it.
+The lock, released on drop. While it is held the file holds the id of this process, so a writer left waiting can name it.
 
 
-** lock::lock_dir
+** =lock::lock_dir=
 
 Source name: =lock::lock_dir=.
 
@@ -1224,14 +1224,14 @@ Source name: =lock::lock_dir=.
 pub fn lock_dir(dir: &Path) -> Result<Lock, String>
 #+end_src
 
-Take the exclusive lock on =dir/lock=, creating the directory, and write this process's pid into it. Waits a bounded time while another process holds it. A default location is made private. One another user owns is still locked, and the warning from =prepare= is recorded.
+Take the exclusive lock on =dir/lock=, creating the directory, and write the id of this process into it. Waits a bounded time while another process holds it. A default location is made private. One another user owns is still locked, and the warning from =prepare= is recorded.
 
 *Errors*
 
-Fails when the directory or the lock file cannot be created, the lock cannot be taken or is still held when the wait runs out (the one line names the holder's pid and how to release it). A default location another user owns is still locked, and =prepare= records =not-owner=.
+Fails when the directory or the lock file cannot be created, the lock cannot be taken or is still held when the wait runs out (the one line names the process that holds it and how to release it). A default location another user owns is still locked, and =prepare= records =not-owner=.
 
 
-** lock::prepare
+** =lock::prepare=
 
 Source name: =lock::prepare=.
 
@@ -1246,7 +1246,7 @@ Make the graph directory. A default location (the state directory, =/tmp/claimda
 Fails when the directory cannot be made or its owner cannot be read.
 
 
-** lock::owned_by
+** =lock::owned_by=
 
 Source name: =lock::owned_by=.
 

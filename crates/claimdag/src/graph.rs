@@ -115,10 +115,10 @@ const MAX_PRUNED: usize = MAX_WORK_NODES;
 /// `work.bin`, so the snapshot keeps the bytes earlier releases wrote.
 const PRUNED_FILE: &str = "pruned.log";
 
-/// Sidecar metadata file beside `work.bin` storing non-default scheduling
-/// fields (`weight` and `resources`). Omitted when every node uses the
-/// defaults (`weight == 1` and empty `resources`), keeping `work.bin`
-/// byte-identical to earlier releases.
+/// The file beside `work.bin` for scheduling fields that differ from the
+/// default (`weight` and `resources`). It is absent when every node has the
+/// defaults (`weight == 1` and empty `resources`), so `work.bin` has the
+/// bytes earlier releases wrote.
 pub const SCHEDULE_FILE: &str = "schedule.tsv";
 const SCHEDULE_FORMAT_V1: &str = "claimdag-schedule/v1";
 
@@ -377,8 +377,8 @@ impl WorkRole {
 }
 
 /// Affinity tier of a work node to a worker's role:
-/// - 0: Exact match (node.role == worker_role), or both are Unset/General
-/// - 1: Flexible match (node.role is Unset/General, or worker_role is Unset/General)
+/// - 0: Exact match (`node_role == worker_role`), or both are `Unset` or `General`
+/// - 1: Flexible match (one of the two is `Unset` or `General`)
 /// - 2: Mismatched specialization (e.g. Explorer assigned to Verifier when alternatives exist)
 #[must_use]
 pub fn role_affinity_tier(node_role: WorkRole, worker_role: WorkRole) -> u8 {
@@ -513,8 +513,8 @@ pub struct WorkNode {
     pub assignee: WorkId,
     pub parent: WorkId,
     pub deps: Vec<WorkId>,
-    /// Kind of each `deps` entry, in the same order. A missing slot is hard,
-    /// which is what a snapshot written before kinds stores.
+    /// Kind of each `deps` entry, in the same order. A missing slot is hard:
+    /// a snapshot written before kinds has none.
     pub dep_kinds: Vec<EdgeKind>,
     pub cas_gen: u64,
     pub created_unix: u64,
@@ -522,7 +522,7 @@ pub struct WorkNode {
     pub finished_unix: u64,
     /// Sole open-content field (writer-owned length).
     pub summary: String,
-    /// Soft hide. Only legal on a terminal node.
+    /// Kept out of the default list. Only legal on a terminal node.
     pub archived: bool,
     /// Estimated work weight / duration for weighted CPM and wave scheduling (default 1).
     pub weight: u64,
@@ -561,7 +561,7 @@ pub struct WorkLedgerEntry {
     pub op: &'static str,
 }
 
-/// The fields an upsert sets on a node.
+/// The fields that [`WorkGraph::upsert`] sets on a node.
 #[derive(Debug, Clone, Copy)]
 pub struct WorkFields<'a> {
     /// What sort of work it is.
@@ -743,7 +743,8 @@ impl WorkGraph {
         active
     }
 
-    /// Default live view hides terminal and archived nodes.
+    /// The live nodes, newest first. A flag adds the terminal nodes, and
+    /// another the archived ones.
     pub fn list_view(&self, show_terminal: bool, show_archived: bool) -> Vec<&WorkNode> {
         let mut v: Vec<_> = self
             .nodes
@@ -898,7 +899,8 @@ impl WorkGraph {
         }
     }
 
-    /// What an upsert is asserting about a node.
+    /// Write `fields` on the node `id`, and make the node when the graph has
+    /// none with that id. A zero `id` asks for a new one.
     pub fn upsert(&mut self, mut id: WorkId, fields: WorkFields<'_>) -> Result<WorkId, String> {
         let WorkFields {
             kind,
@@ -1524,7 +1526,7 @@ impl WorkGraph {
     /// 3. Worker dispersion / Power-of-Two choices: pseudo-random hash ranking
     ///    seeded by worker identity so concurrent workers naturally inspect
     ///    distinct candidates without central lock contention.
-    /// 4. Starvation prevention: older ready nodes (updated_unix) are prioritized.
+    /// 4. Starvation prevention: older ready nodes (`updated_unix`) are prioritized.
     /// 5. Deterministic tie-break by node id.
     #[must_use]
     pub fn ready_view_balanced(

@@ -57,8 +57,8 @@ def render() -> str:
         "#+description: Public items of the claimdag crate, generated from the Rust sources.",
         "#+options: toc:nil num:nil",
         "",
-        "The items below are the public surface of the =claimdag= library, read from",
-        "the crate sources. =cargo doc --no-deps -p claimdag= writes the same items",
+        "This page lists the public items of the =claimdag= library, read from the",
+        "crate sources. =cargo doc --no-deps -p claimdag= writes the same items",
         "as HTML. =docs/build.sh= and the docs-site workflow copy that HTML to",
         "=rustdoc/claimdag/index.html= next to this page.",
         "",
@@ -83,7 +83,7 @@ def render() -> str:
     for public_name, (module, rust_name) in exports:
         item = by_rust.get((module, rust_name))
         if item is None:
-            lines.append(f"** {public_name}")
+            lines.append(f"** ={public_name}=")
             lines.append("")
             lines.append(f"Re-exported from ={module}::{rust_name}=. The source item was not found.")
             lines.append("")
@@ -106,7 +106,7 @@ def render() -> str:
 
 
 def emit_item(title: str, item: Item, parsed: dict[str, File], module: str) -> list[str]:
-    out = [f"** {title}", ""]
+    out = [f"** ={title}=", ""]
     if title != item.name:
         out.append(f"Source name: ={module}::{item.name}=.")
         out.append("")
@@ -154,7 +154,7 @@ def emit_item(title: str, item: Item, parsed: dict[str, File], module: str) -> l
                 out.append(f"- ={sig}=")
         out.append("")
     for child in methods:
-        out.append(f"*** {title}::{child.name}")
+        out.append(f"*** ={title}::{child.name}=")
         out.append("")
         out.append("#+begin_src rust")
         out.append(child.signature.rstrip())

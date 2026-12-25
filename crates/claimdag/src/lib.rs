@@ -1,7 +1,7 @@
 //! claimdag: CAS claim/complete on a DAG.
 //!
-//! The host process is the sole mutator. Snapshot is unpacked Cap'n
-//! `work.bin` (mmap).
+//! Only the host process writes the graph. The snapshot is `work.bin`, an
+//! unpacked Cap'n Proto message that readers map.
 
 mod claimdag_capnp;
 // The schema before edge kinds. Writing through it leaves `depKinds` off
