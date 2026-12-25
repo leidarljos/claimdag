@@ -13,12 +13,14 @@ unblock the next.
    $ a=$(claimdag upsert --summary "parse the manifest header")
    $ b=$(claimdag upsert --summary "reject a manifest with no header" --parent $a)
    $ claimdag link $a $b
+   092dca29...  71368334...
    $ claimdag list
    71368334...  todo  task  gen=1  reject a manifest with no header
    092dca29...  ready  task  gen=1  parse the manifest header
 
 Ids are 32 hex characters, minted from the node's own fields. ``link`` adds a
-hard dependency: the child becomes ready when the parent is done.
+hard dependency and prints its two ends: the child becomes ready when the
+parent is done.
 Readiness is derived, never set by hand. ``list`` prints newest first, and
 breaks a tie on the id, so those two lines can swap.
 
