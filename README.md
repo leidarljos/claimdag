@@ -21,7 +21,7 @@ Docs: https://leidarljos.github.io/claimdag/
 | [Explanation](https://leidarljos.github.io/claimdag/explanation.html) | Why completing leaves the tracker ticket unchanged |
 | [Changelog](https://leidarljos.github.io/claimdag/changelog.html) | What each version changed |
 
-The seat that claims through this graph is documented at https://leidarljos.github.io.
+`ljos`, the command that claims a ticket's work in this graph: https://leidarljos.github.io.
 
 ## Install
 
