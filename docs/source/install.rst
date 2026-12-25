@@ -24,7 +24,7 @@ Target                        Host
 Linux
 =====
 
-On x86\ :sub:`64` or aarch64 Linux, with `cargo-binstall <https://github.com/cargo-bins/cargo-binstall>`__ installed:
+On ``x86_64`` or ``aarch64`` Linux, with `cargo-binstall <https://github.com/cargo-bins/cargo-binstall>`__ installed:
 
 .. code:: console
 

@@ -24,7 +24,7 @@ The release workflow publishes one archive per target. The file name is
 
 * Linux
 
-On x86_64 or aarch64 Linux, with [[https://github.com/cargo-bins/cargo-binstall][cargo-binstall]] installed:
+On =x86_64= or =aarch64= Linux, with [[https://github.com/cargo-bins/cargo-binstall][cargo-binstall]] installed:
 
 #+begin_src console
 $ cargo binstall claimdag-cli

@@ -48,7 +48,8 @@ def render(markdown: str) -> str:
     lines = [
         "#+title: Changelog",
         "#+description: What each claimdag version changed, from CHANGELOG.md.",
-        "#+options: toc:nil num:nil",
+        # Names hold underscores, which Org reads as subscripts.
+        "#+options: toc:nil num:nil ^:nil",
         "",
         "This page is =CHANGELOG.md=. The version line in the workspace",
         "=Cargo.toml= is the version the crates publish.",

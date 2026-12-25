@@ -139,7 +139,7 @@ Fixes
 - A refused claim now names the holder, the unfinished dependencies, or the generation, and the command that clears it.
   A refused upsert, link, unlink or archive names the node and how to resolve it.
 - A refused claimdag command now names the node, its claimant and the command that resolves it.
-- A release or complete that names nobody still runs, and so does a release, complete, renew or set\ :sub:`running` whose actor is not the holder.
+- A release or complete that names nobody still runs, and so does a release, complete, renew or set_running whose actor is not the holder.
   Each writes ``allow``, ``warn`` and the rule, separated by tabs, on stderr and in ``warn.log``.
   A default directory another user owns is opened the same way, with the rule ``not-owner``.
   ``--force`` still appends to ``forced.log``.
