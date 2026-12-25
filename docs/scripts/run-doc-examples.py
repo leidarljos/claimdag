@@ -27,6 +27,7 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PAGES = (
     ROOT / "README.md",
+    ROOT / "docs" / "orgmode" / "index.org",
     ROOT / "docs" / "orgmode" / "getting-started.org",
     ROOT / "docs" / "orgmode" / "howto-dir.org",
     ROOT / "docs" / "orgmode" / "howto-take.org",
@@ -40,7 +41,11 @@ PAGES = (
 # would be shared with whatever else is on the machine, so both become the
 # scratch directory this run created.
 DOC_DIRS = ("/tmp/demo-claims", "/tmp/demo-seat", "/var/lib/seat")
-INTRO_PAGES = {ROOT / "README.md", ROOT / "docs" / "orgmode" / "getting-started.org"}
+INTRO_PAGES = {
+    ROOT / "README.md",
+    ROOT / "docs" / "orgmode" / "index.org",
+    ROOT / "docs" / "orgmode" / "getting-started.org",
+}
 
 # Eight hex digits is how these pages abbreviate an id. The program prints
 # 32, which is the width of a WorkId. A shorter or longer abbreviation is
