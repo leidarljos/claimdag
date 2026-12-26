@@ -46,7 +46,7 @@ From crates.io
 ==============
 
 Any host with a Rust toolchain can build from crates.io. ``claimdag`` and
-``claimdag-cli`` declare ``rust-version`` 1.85. ``claimdag-mcp`` and
+``claimdag-cli`` declare ``rust-version`` 1.87. ``claimdag-mcp`` and
 ``claimdag-tui`` declare ``rust-version`` 1.88.
 
 .. code:: console
