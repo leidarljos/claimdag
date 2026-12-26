@@ -12,9 +12,10 @@ members = [
 # blocks; `cog -r @cogfiles.txt` rewrites them from this line.
 version = "0.12.1"
 edition = "2021"
-# `cargo +1.85 check -p claimdag --all-targets` passes on rustc 1.85.1
-# (4eb161250, 2025-03-15). claimdag-mcp and claimdag-tui set their own.
-rust-version = "1.85"
+# capnp 0.28.6 declares rust-version 1.87.0 and criterion 0.8.2 declares
+# 1.86, so the workspace floor is 1.87. claimdag-mcp and claimdag-tui set
+# their own.
+rust-version = "1.87"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/leidarljos/claimdag"
 homepage = "https://leidarljos.github.io/claimdag/"

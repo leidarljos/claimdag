@@ -12,7 +12,7 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Through
 
 /// How long criterion spends measuring one group.
 ///
-/// Criterion 0.5.1's default is 5 s (`measurement_time` on `Criterion`).
+/// Criterion 0.8.2's default is 5 s (`measurement_time` on `Criterion`).
 /// Its linear sample of the default 100 points is `n(n + 1) / 2` = 5050
 /// iterations, and it will not cut that sample short. `ready` over 4096
 /// nodes in chains of 64, built the way [`graph`] builds it, took 1254 µs
