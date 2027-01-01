@@ -17,7 +17,7 @@ session.
 
 * Session snapshot
 
-claimdag holds the work one host process is handing out now. The snapshot
+claimdag tracks the work one host process is handing out now. The snapshot
 lives in the runtime directory, is capped at 4096 nodes, and prunes
 finished work to stay under the cap. The bytes belong to the session that
 wrote them. =measurements/node-cap.org= is the timing that picked 4096: a

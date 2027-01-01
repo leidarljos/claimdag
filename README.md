@@ -53,7 +53,7 @@ gen=2
 [tutorial](https://leidarljos.github.io/claimdag/getting-started.html) goes on
 through claim, release and complete.
 
-## What holds
+## Guarantees
 
 - One process writes the graph. The snapshot is one Cap'n Proto file, `work.bin`, and readers map it. The library has no RPC surface; `claimdag-mcp` serves a graph to a client.
 - `claim` compares the node's generation when `--gen` names one. A terminal status is final.
