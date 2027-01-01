@@ -52,7 +52,7 @@ Status        Meaning
 ============= ================================================================================================
 ``todo``      Stored status. Dependencies still decide whether it is ready.
 ``ready``     Derived. Every dependency is ``done``, and the node is unheld.
-``claimed``   One assignee holds it. ``claim`` is the call that writes this.
+``claimed``   One assignee has claimed it. ``claim`` is the call that writes this.
 ``running``   Held. ``WorkGraph::set_running`` writes it. The command line has no verb for it.
 ``blocked``   ``upsert`` may store this on an unheld node. It becomes ready when every dependency is ``done``.
 ``done``      Terminal. ``complete --status done`` is refused while a dependency is unfinished.
@@ -62,8 +62,8 @@ Status        Meaning
 
 ``ready`` is derived. Asking ``upsert`` for ``ready`` still leaves the
 dependencies in charge: a node with an unfinished dependency is stored as
-``todo``. A claim requires ``ready``. An assignee holds at most one node that
-is ``claimed`` or ``running``.
+``todo``. A claim requires ``ready``. An assignee keeps at most one node in
+``claimed`` or ``running``.
 
 Terminal status stays until ``reopen``, which returns the node to ready and
 moves the generation. Calling ``complete`` again with another terminal
@@ -71,7 +71,7 @@ status leaves the stored status unchanged and prints that stored status.
 The snapshot keeps no record of the earlier
 completion. ``archive`` sets a flag on a terminal node and moves the
 generation. The status field stays ``done``, ``failed``, or ``cancelled``. The
-node stays in the snapshot. ``list`` hides archived nodes unless ``--archived``
+node stays in the snapshot. ``list`` omits archived nodes unless ``--archived``
 or ``--all`` is set.
 
 Generation
@@ -90,7 +90,7 @@ leaves it.
 Snapshot
 ========
 
-The graph directory holds ``work.bin``, an unpacked Cap'n Proto message.
+The graph directory stores ``work.bin``, an unpacked Cap'n Proto message.
 Writers replace the file by rename. Readers map it. The
 :doc:`architecture <architecture>` page is the cap and the lock. The
 :doc:`directory how-to <howto-dir>` is which path that file is on.

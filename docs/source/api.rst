@@ -1,4 +1,4 @@
-The items below are the public surface of the ``claimdag`` library, read from
+These items form the public API of the ``claimdag`` library, read from
 the crate sources. ``cargo doc --no-deps -p claimdag`` writes the same items
 as HTML. ``docs/build.sh`` and the docs-site workflow copy that HTML to
 ``rustdoc/claimdag/index.html`` next to this page.

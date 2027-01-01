@@ -9,7 +9,7 @@ A claim is a lease
 
 A holder that exits without ``release`` leaves the node claimed. One
 assignee has at most one live node, so that identity takes nothing else
-while the claim stands. ``release`` hands the claim back and moves the
+while the claim is active. ``release`` hands the claim back and moves the
 generation. ``renew`` writes a new timestamp and leaves the generation where
 it is. ``reclaim`` returns every claimed or running node whose timestamp is
 at least the lease seconds old, and moves the generation. Chubby's leases
@@ -72,7 +72,7 @@ because the file is replaced by rename. The wait is one second.
 The session and the tracker
 ===========================
 
-claimdag holds the work one host process is handing out: who is on what,
+claimdag tracks the work one host process is handing out: who is on what,
 what is unblocked, what finished. The snapshot lives in the runtime
 directory, is capped at 4096 nodes, and prunes finished work to stay under
 the cap. The bytes belong to the session that wrote them.
@@ -86,7 +86,7 @@ that has to survive the session belongs in the tracker.
 What a node can name
 ====================
 
-Summary is the open text field. A node that stands for a tracked issue
+Summary is the open text field. A node representing a tracked issue
 opens its summary with that issue's id:
 
 .. code:: console
@@ -94,7 +94,7 @@ opens its summary with that issue's id:
    $ claimdag upsert --summary "vissue-4asb land the adapter"
    $ claimdag list --json | grep vissue-4asb
 
-The tracker holds the citation. The node carries the tracker id in its
+The tracker stores the citation. The node carries the tracker id in its
 summary. The accession stays in the tracker, the memory pack, and the deed
 store, which keep their bytes after this graph has pruned the finished
 node. The :doc:`seat <seat>` page names those stores.
