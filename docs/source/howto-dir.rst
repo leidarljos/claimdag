@@ -9,7 +9,7 @@ that variable is set.
 
 With no runtime directory the defaults are tried in this order:
 ``$XDG_STATE_HOME/claimdag``, ``~/.local/state/claimdag``, ``/tmp/claimdag-UID``,
-and ``/tmp/claimdag``. The first that holds a graph this user owns is used,
+and ``/tmp/claimdag``. The first directory with a graph this user owns is used,
 otherwise the first that applies. ``/tmp`` here is the path ``/tmp``, so two
 seats on one host reach the same ``/tmp/claimdag-UID``. The working directory
 is never a default.
@@ -21,7 +21,7 @@ named by ``CLAIMDAG_DIR`` or ``--dir`` is used as given, with no such line, so
 a team can share one on purpose.
 
 A reader that finds no graph says so. The message names the directory,
-says it holds no ``work.bin`` or that the directory does not exist, and
+says it contains no ``work.bin`` or that the directory does not exist, and
 points to ``upsert``. A writer on a missing directory creates the snapshot.
 The first ``upsert`` is that writer:
 
@@ -38,7 +38,7 @@ the last line says ``claimdag where --move`` will move it to the first
 default. ``--move`` moves ``work.bin``, ``forced.log``, ``warn.log``, and
 ``handles.json``.
 
-When another location also holds a graph, the command line, the pane, and
+When another location also contains a graph, the command line, the pane, and
 the server write one stderr line: which directory is in use, and which
 others hold work. They write it once, and again when that list changes. A
 directory named by ``CLAIMDAG_DIR`` or ``--dir`` gets no such line. The line

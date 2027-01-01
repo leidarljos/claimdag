@@ -47,7 +47,7 @@ Why
 
 A holder that exits without ``release`` leaves the node claimed. One
 assignee has at most one live node, so that identity takes nothing else
-while the claim stands. The lease is the bound on that quiet time:
+while the claim is active. The lease is the bound on that quiet time:
 ``renew`` records that the holder is still there, and ``reclaim`` returns
 every claim that has been quiet longer than the lease, moving the
 generation. A later ``complete --gen`` from the old holder is refused. The
