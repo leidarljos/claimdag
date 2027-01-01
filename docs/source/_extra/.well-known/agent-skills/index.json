@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schemas.agentskills.io/discovery/0.2.0/schema.json",
+  "skills": [
+    {
+      "name": "claimdag-docs",
+      "type": "skill-md",
+      "description": "Look up claimdag dependency-aware claim graph commands, lease rules, and documentation.",
+      "url": "https://leidarljos.github.io/claimdag/.well-known/agent-skills/claimdag-docs/SKILL.md",
+      "digest": "sha256:8ebda3424815818c5f447afb2e7c8530fe9772fe27c7c65b22d4dc4cdd9c3142"
+    }
+  ]
+}
