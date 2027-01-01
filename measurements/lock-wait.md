@@ -2,9 +2,9 @@
 
 `WAIT` and `RETRY` in `crates/claimdag/src/lock.rs` come from these numbers.
 
-The section is what one command-line write holds the graph lock for: take
+The section is the critical path under the graph lock for one command-line write: take
 the lock, `load_for_write`, one upsert, `save_dir`, let the lock go. It is
-timed on a graph filled with finished work until prune holds it at the
+timed on a graph filled with finished work until prune keeps it at the
 4096-node cap (`work.bin` 786,528 bytes). The upsert adds a node, so every
 section also runs a prune.
 
@@ -16,10 +16,10 @@ Machine: Intel Xeon (family 6, model 207), 8 cores, one thread per core,
 Linux 6.12, ext4. CPU only. rustc 1.97.1, release profile.
 
 Before is `e0f79d7ee343a74819ccb7421bc9ac644c1d8479` (v0.8.0) with only the
-measurement test added; its lock blocks for as long as the holder holds.
+measurement test added; its lock blocks until the current owner releases it.
 After is the commit that adds this file, whose lock also writes the pid in
-and empties the file on release. Ten runs of 1000 sections each, before
-and after taken in turn.
+and empties the file on release. Ten runs of 1000 sections each, alternating
+before and after runs.
 
 | run | before median | before p99 | before max | after median | after p99 | after max |
 |----:|--------------:|-----------:|-----------:|-------------:|----------:|----------:|

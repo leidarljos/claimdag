@@ -10,7 +10,7 @@ call pays a fixed part and a part for each node. These numbers set
 
 - CPU: Intel Xeon (family 6, model 207, stepping 2), 8 cores, 1 thread per
   core, 1 socket. CPU only.
-- Disk: ext4, which also holds the temporary directory the graphs live in.
+- Disk: ext4, which also stores the temporary directory the graphs live in.
 - Linux 6.12.94, Ubuntu 24.04.5, Rust 1.97.1, release build.
 - Code: e0f79d7 (v0.8.0) with this change applied. Rows marked e0f79d7 ran
   that commit alone, with =examples/node_cap.rs= copied in.
@@ -33,8 +33,8 @@ The e0f79d7 rows are the first loop with =4096= as the sizes, run on that
 commit between the runs of this change. It stops after the =finished= row,
 because e0f79d7 writes no =pruned.log= for the =compact= row to fill.
 
-Each run prints one table. Every cell is the median of 21 calls, and every
-figure below is the median of the five runs (three for the summary lengths),
+Each run prints one table. Every cell is the median of 21 calls, and each
+reported figure is the median of the five runs (three for the summary lengths),
 with the range of the write column across them. The columns:
 
 - bytes: the size of =work.bin=.
@@ -62,7 +62,7 @@ write updates an existing node.
 
 The snapshot is 96 bytes plus 192 a node. A least-squares line through the
 medians puts a read at 0.7 ms plus 0.61 µs a node, and a write at 2.5 ms plus
-1.08 µs a node. The cost is not flat, so the cap stays.
+1.08 µs a node. Write latency rises with node count, so the cap stays.
 
 * The budget, and the cap it gives
 
@@ -98,7 +98,7 @@ that ceiling does.
 least a graph's worth of dropped nodes named in =pruned.log=. The write
 creates a node, so it drops one and appends its line. =compact=: the same
 graph with =pruned.log= naming twice the cap, so the write also rewrites the
-file down to the newest 4096. The read asks for a node the graph holds.
+file down to the newest 4096. The read asks for a live node in the graph.
 
 | graph    | code        | load ms | save ms | read ms | write ms | write range |
 |----------+-------------+---------+---------+---------+----------+-------------|
@@ -124,7 +124,7 @@ creation and a finish, which is 8192 entries of 64 bytes, 512 KiB. That is
 under the 768 KiB snapshot of the same graph.
 
 =MAX_PRUNED= is one graph's worth, 4096 nodes, so a finished node is
-answered for until as many again have been dropped after it. The file holds
+answered for until as many again have been dropped after it. The file stores
 at most twice that, one =ID STATUS= line of 38 to 43 bytes for each, so at
 most 344 KiB. The =compact= write above reads and rewrites the largest it
 gets.
