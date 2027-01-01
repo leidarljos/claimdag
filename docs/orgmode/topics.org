@@ -9,7 +9,7 @@ Topics are the background for someone who has run the
 
 - [[file:concepts.org][Concepts]] draws a node, the parent edge, the dependency edge, and the generation.
 - [[file:explanation.org][Explanation]] is why a claim expires and why =complete --gen= refuses a stale holder.
-- [[file:architecture.org][Architecture]] is the snapshot file, the 4096-node cap, and which crate holds what.
+- [[file:architecture.org][Architecture]] is the snapshot file, the 4096-node cap, and which crate implements each layer.
 - [[file:seat.org][In the seat]] is the other crates a session reads, and the sites that document them.
 
 The [[file:reference.org][reference]] and the [[file:api.org][API reference]]
